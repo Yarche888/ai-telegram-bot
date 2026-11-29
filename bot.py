@@ -25,7 +25,7 @@ def log(msg: str):
 # Инициализируем клиент с таймаутом (в секундах), чтобы запрос не висел вечно
 client = genai.Client(
     api_key=GEMINI_KEY,
-    http_options={"api_version": "v1beta", "timeout": 120},
+    
 )
 
 bot = telebot.TeleBot(BOT_TOKEN)
