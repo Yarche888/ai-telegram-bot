@@ -13,6 +13,8 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 USER_ID = int(os.environ.get("USER_ID", 0))
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 
+MODEL_NAME = "gemini-3.5-flash-lite"
+
 
 def log(msg: str):
     """Печатает лог с меткой времени и немедленным сбросом буфера для Render."""
@@ -37,27 +39,27 @@ def check_access(message):
     return message.from_user and message.from_user.id == USER_ID
 
 
-def ask_gemini(prompt_text, retries=3, delay=5):
-    """Запрос через управляемого агента с версией v1beta"""
-    log(f"➡️ Старт ask_gemini (длина промпта: {len(prompt_text)} символов)")
+def ask_gemini(prompt_text, retries=2, delay=2):
+    """Запрос к модели Gemini через стандартный generate_content."""
+    log(f"➡️ Старт ask_gemini (модель: {MODEL_NAME}, длина промпта: {len(prompt_text)} символов)")
     for attempt in range(retries):
         t0 = time.time()
         try:
-            log(f"📡 Попытка {attempt + 1}/{retries}: вызываем client.interactions.create...")
-            interaction = client.interactions.create(
-                agent="antigravity-preview-09-2026",
-                input=prompt_text,
-                environment="remote",
+            log(f"📡 Попытка {attempt + 1}/{retries}: вызываем client.models.generate_content...")
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt_text,
             )
             elapsed = round(time.time() - t0, 1)
-            log(f"✅ Ответ от interactions.create получен за {elapsed} сек")
+            log(f"✅ Ответ получен за {elapsed} сек")
 
-            if interaction and interaction.output_text:
-                log(f"📝 Длина ответа: {len(interaction.output_text)} символов")
-                return interaction.output_text
+            answer_text = getattr(response, "text", None)
+            if answer_text:
+                log(f"📝 Длина ответа: {len(answer_text)} символов")
+                return answer_text
             else:
-                log("⚠️ Агент вернул пустой output_text")
-                return "⚠️ Агент вернул пустой ответ."
+                log("⚠️ Модель вернула пустой text")
+                return "⚠️ Модель вернула пустой ответ."
         except APIError as e:
             elapsed = round(time.time() - t0, 1)
             log(f"❌ APIError на попытке {attempt + 1} (через {elapsed} сек): {e}")
@@ -68,8 +70,7 @@ def ask_gemini(prompt_text, retries=3, delay=5):
                     continue
                 else:
                     return "❌ Лимит запросов исчерпан, попробуй позже."
-            else:
-                return f"❌ Ошибка API Gemini: {e}"
+            return f"❌ Ошибка API Gemini: {e}"
         except Exception as e:
             elapsed = round(time.time() - t0, 1)
             log(f"💥 Неожиданная ошибка на попытке {attempt + 1} (через {elapsed} сек): {type(e).__name__}: {e}")
@@ -77,7 +78,7 @@ def ask_gemini(prompt_text, retries=3, delay=5):
                 log(f"🔄 Повтор через {delay} сек...")
                 time.sleep(delay)
                 continue
-            return f"❌ Ошибка при обращении к агенту ({type(e).__name__}): {e}"
+            return f"❌ Ошибка при обращении к Gemini ({type(e).__name__}): {e}"
 
 
 def send_long_reply(message, status_msg, text):
@@ -137,7 +138,7 @@ def send_welcome(message):
         return
     bot.reply_to(
         message,
-        "Привет! Бот на агенте (v1beta) запущен и готов к работе.\n\n"
+        "Привет! Бот запущен и готов к работе.\n\n"
         "⏰ Чтобы поставить будильник, используй команду:\n"
         "`/alarm ЧЧ:ММ Текст напоминания` (например: `/alarm 07:30 Вставать и пить кофе`)",
         parse_mode="Markdown",
@@ -199,7 +200,7 @@ def handle_message(message):
         bot.reply_to(message, "Доступ запрещен.")
         return
 
-    status_msg = bot.reply_to(message, "⏳ Секунду, агент анализирует запрос...")
+    status_msg = bot.reply_to(message, "⏳ Секунду, анализирую запрос...")
     ai_response = ask_gemini(message.text)
     send_long_reply(message, status_msg, ai_response)
 
