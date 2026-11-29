@@ -1,245 +1,233 @@
 import os
+import threading
 import time
-from threading import Thread
-from datetime import datetime, timedelta
-import telebot
+from datetime import datetime
+
+from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError
-from apscheduler.schedulers.background import BackgroundScheduler
+import pytz
+import telebot
 
 # Загружаем переменные окружения
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
-USER_ID = int(os.environ.get("USER_ID", 0))
+USER_ID = int(os.environ.get("USER_ID", "0"))
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+PORT = int(os.environ.get("PORT", "10000"))
+TZ_NAME = os.environ.get("TZ", "Europe/Kyiv")
+
+if not BOT_TOKEN or not GEMINI_KEY:
+  raise RuntimeError("Не заданы BOT_TOKEN или GEMINI_API_KEY в переменных окружения")
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 
+SYSTEM_INSTRUCTION = (
+    "Ты полезный ассистент в Telegram. Отвечай по делу, понятно и структурированно. "
+    "Когда нужна актуальная информация из интернета (погода, цены, наличие товаров, ссылки и обзоры), "
+    "используй встроенный поиск Google. Если не можешь оформить заказ напрямую на сайте, "
+    "честно скажи об этом и дай конкретные варианты, ссылки или параметры для поиска."
+)
+
 
 def log(msg: str):
-    """Печатает лог с меткой времени и немедленным сбросом буфера для Render."""
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}", flush=True)
+  """Печатает лог с меткой времени и немедленным сбросом буфера для Render."""
+  ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  print(f"[{ts}] {msg}", flush=True)
 
 
-# Инициализируем клиент с таймаутом (в секундах), чтобы запрос не висел вечно
-client = genai.Client(
-    api_key=GEMINI_KEY,
-    
-)
+# Инициализируем клиент Gemini без кастомного timeout в http_options
+client = genai.Client(api_key=GEMINI_KEY)
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
 # Инициализируем планировщик для будильников и напоминаний
-scheduler = BackgroundScheduler()
+tz = pytz.timezone(TZ_NAME)
+scheduler = BackgroundScheduler(timezone=tz)
 scheduler.start()
 
-
-def check_access(message):
-    return message.from_user and message.from_user.id == USER_ID
-
-
-def ask_gemini(prompt_text, retries=2, delay=2):
-    """Запрос к модели Gemini через стандартный generate_content."""
-    log(f"➡️ Старт ask_gemini (модель: {MODEL_NAME}, длина промпта: {len(prompt_text)} символов)")
-    for attempt in range(retries):
-        t0 = time.time()
-        try:
-            log(f"📡 Попытка {attempt + 1}/{retries}: вызываем client.models.generate_content...")
-            response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt_text,
-            )
-            elapsed = round(time.time() - t0, 1)
-            log(f"✅ Ответ получен за {elapsed} сек")
-
-            answer_text = getattr(response, "text", None)
-            if answer_text:
-                log(f"📝 Длина ответа: {len(answer_text)} символов")
-                return answer_text
-            else:
-                log("⚠️ Модель вернула пустой text")
-                return "⚠️ Модель вернула пустой ответ."
-        except APIError as e:
-            elapsed = round(time.time() - t0, 1)
-            log(f"❌ APIError на попытке {attempt + 1} (через {elapsed} сек): {e}")
-            if "429" in str(e) or "ResourceExhausted" in str(e):
-                if attempt < retries - 1:
-                    log(f"⚠️ Превышен лимит запросов (429). Ждем {delay} сек...")
-                    time.sleep(delay)
-                    continue
-                else:
-                    return "❌ Лимит запросов исчерпан, попробуй позже."
-            return f"❌ Ошибка API Gemini: {e}"
-        except Exception as e:
-            elapsed = round(time.time() - t0, 1)
-            log(f"💥 Неожиданная ошибка на попытке {attempt + 1} (через {elapsed} сек): {type(e).__name__}: {e}")
-            if attempt < retries - 1:
-                log(f"🔄 Повтор через {delay} сек...")
-                time.sleep(delay)
-                continue
-            return f"❌ Ошибка при обращении к Gemini ({type(e).__name__}): {e}"
-
-
-def send_long_reply(message, status_msg, text):
-    """Редактирует статусное сообщение или разбивает длинный ответ на части по 4000 символов."""
-    max_len = 4000
-    if len(text) <= max_len:
-        try:
-            bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=status_msg.message_id,
-                text=text,
-            )
-            log("✉️ Ответ отправлен через edit_message_text")
-            return
-        except Exception as e:
-            log(f"⚠️ Не удалось отредактировать статусное сообщение: {e}")
-            bot.reply_to(message, text)
-            log("✉️ Ответ отправлен через reply_to")
-            return
-
-    # Если текст длинный — первую часть кладём в status_msg, остальное досылаем следом
-    chunks = [text[i : i + max_len] for i in range(0, len(text), max_len)]
-    log(f"✂️ Ответ длинный ({len(text)} симв.), режем на {len(chunks)} частей")
-    try:
-        bot.edit_message_text(
-            chat_id=message.chat.id,
-            message_id=status_msg.message_id,
-            text=chunks[0],
-        )
-    except Exception as e:
-        log(f"⚠️ Ошибка редактирования первой части: {e}")
-        bot.reply_to(message, chunks[0])
-
-    for idx, chunk in enumerate(chunks[1:], start=2):
-        bot.send_message(message.chat.id, chunk)
-        log(f"✉️ Отправлена часть {idx}/{len(chunks)}")
-
-
-def trigger_alarm(chat_id, text):
-    """Функция будильника, которая сработает в назначенное время"""
-    try:
-        bot.send_message(
-            chat_id,
-            f"⏰ **Вставай! Время пришло!**\n\n💬 Заметка: {text}",
-            parse_mode="Markdown",
-        )
-        log(f"⏰ Будильник сработал для chat_id={chat_id}")
-    except Exception as e:
-        log(f"⚠️ Ошибка отправки будильника: {e}")
-
-
-@bot.message_handler(commands=["start"])
-def send_welcome(message):
-    log(f"📩 Команда /start от user_id={message.from_user.id}")
-    if not check_access(message):
-        bot.reply_to(message, "Доступ запрещен.")
-        return
-    bot.reply_to(
-        message,
-        "Привет! Бот запущен и готов к работе.\n\n"
-        "⏰ Чтобы поставить будильник, используй команду:\n"
-        "`/alarm ЧЧ:ММ Текст напоминания` (например: `/alarm 07:30 Вставать и пить кофе`)",
-        parse_mode="Markdown",
-    )
-
-
-@bot.message_handler(commands=["alarm"])
-def set_alarm(message):
-    log(f"📩 Команда /alarm от user_id={message.from_user.id}: {message.text}")
-    if not check_access(message):
-        bot.reply_to(message, "Доступ запрещен.")
-        return
-
-    args = message.text.split(maxsplit=2)
-    if len(args) < 2:
-        bot.reply_to(
-            message,
-            "⚠️ Укажи время в формате ЧЧ:ММ. Пример:\n`/alarm 07:30 Вставать!`",
-            parse_mode="Markdown",
-        )
-        return
-
-    time_str = args[1]
-    alarm_text = args[2] if len(args) > 2 else "Пора просыпаться!"
-
-    try:
-        now = datetime.now()
-        alarm_time = datetime.strptime(time_str, "%H:%M").replace(
-            year=now.year, month=now.month, day=now.day
-        )
-
-        if alarm_time <= now:
-            alarm_time += timedelta(days=1)
-
-        scheduler.add_job(
-            trigger_alarm,
-            "date",
-            run_date=alarm_time,
-            args=[message.chat.id, alarm_text],
-        )
-
-        bot.reply_to(
-            message,
-            f"✅ Будильник успешно установлен на **{alarm_time.strftime('%Y-%m-%d %H:%M')}**!",
-            parse_mode="Markdown",
-        )
-    except ValueError:
-        bot.reply_to(message, "❌ Неверный формат времени. Используй ЧЧ:ММ (например, 07:30).")
-
-
-@bot.message_handler(func=lambda message: True)
-def handle_message(message):
-    user_id = message.from_user.id if message.from_user else None
-    text_preview = (message.text or "")[:80].replace("\n", " ")
-    log(f"📩 Входящее сообщение от user_id={user_id}: '{text_preview}'")
-
-    if not check_access(message):
-        log(f"⛔ Отказ в доступе для user_id={user_id}")
-        bot.reply_to(message, "Доступ запрещен.")
-        return
-
-    status_msg = bot.reply_to(message, "⏳ Секунду, анализирую запрос...")
-    ai_response = ask_gemini(message.text)
-    send_long_reply(message, status_msg, ai_response)
-
-
-# Настройка Flask для Render и Keep-Alive пингера
+# Flask-приложение для keep-alive / healthcheck на Render
 app = Flask(__name__)
 
 
 @app.route("/")
-def index():
-    return "Bot is running!"
+@app.route("/health")
+def health():
+  return "OK", 200
+
+
+def check_access(message) -> bool:
+  if not message.from_user:
+    return False
+  if USER_ID == 0:
+    return True
+  return message.from_user.id == USER_ID
+
+
+def split_text(text: str, limit: int = 4000) -> list[str]:
+  """Режет длинный ответ на куски под лимит Telegram."""
+  if len(text) <= limit:
+    return [text]
+  chunks = []
+  while text:
+    if len(text) <= limit:
+      chunks.append(text)
+      break
+    cut = text.rfind("\n", 0, limit)
+    if cut == -1:
+      cut = text.rfind(" ", 0, limit)
+    if cut <= 0:
+      cut = limit
+    chunks.append(text[:cut].strip())
+    text = text[cut:].strip()
+  return [c for c in chunks if c]
+
+
+def send_long_reply(chat_id: int, placeholder_msg_id: int, text: str):
+  """Редактирует временное сообщение первым куском и досылает остаток."""
+  parts = split_text(text or "Пустой ответ от модели.")
+  try:
+    bot.edit_message_text(
+        chat_id=chat_id, message_id=placeholder_msg_id, text=parts[0]
+    )
+    log("✉️ Ответ отправлен через edit_message_text")
+  except Exception as e:
+    log(
+        f"⚠️ Не удалось отредактировать сообщение ({e}), отправляем новым"
+        " сообщением"
+    )
+    bot.send_message(chat_id, parts[0])
+
+  for extra in parts[1:]:
+    bot.send_message(chat_id, extra)
+
+
+def extract_grounding_links(response) -> list[str]:
+  """Достаёт уникальные ссылки из метаданных Google Search Grounding, если они есть."""
+  links = []
+  seen = set()
+  try:
+    candidates = getattr(response, "candidates", None) or []
+    for cand in candidates:
+      meta = getattr(cand, "grounding_metadata", None)
+      chunks = getattr(meta, "grounding_chunks", None) or []
+      for ch in chunks:
+        web = getattr(ch, "web", None)
+        uri = getattr(web, "uri", None) if web else None
+        title = getattr(web, "title", None) if web else None
+        if uri and uri not in seen:
+          seen.add(uri)
+          label = title.strip() if title else uri
+          links.append(f"• {label}: {uri}")
+  except Exception as e:
+    log(f"⚠️ Не удалось извлечь ссылки поиска: {e}")
+  return links
+
+
+def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
+  """Запрос к Gemini с подключённым поиском Google и ретраями."""
+  log(
+      f"➡️ Старт ask_gemini (модель: {MODEL_NAME}, длина промпта:"
+      f" {len(prompt_text)} символов)"
+  )
+
+  config = types.GenerateContentConfig(
+      system_instruction=SYSTEM_INSTRUCTION,
+      tools=[types.Tool(google_search=types.GoogleSearch())],
+  )
+
+  for attempt in range(1, retries + 1):
+    t0 = time.time()
+    try:
+      log(
+          f"📡 Попытка {attempt}/{retries}: вызываем"
+          " client.models.generate_content..."
+      )
+      response = client.models.generate_content(
+          model=MODEL_NAME,
+          contents=prompt_text,
+          config=config,
+      )
+      elapsed = time.time() - t0
+      answer = (response.text or "").strip()
+      sources = extract_grounding_links(response)
+      if sources:
+        answer = f"{answer}\n\nИсточники:\n" + "\n".join(sources[:5])
+
+      log(f"✅ Ответ получен за {elapsed:.1f} сек (длина: {len(answer)} символов)")
+      return answer or "Модель вернула пустой ответ."
+
+    except APIError as e:
+      elapsed = time.time() - t0
+      log(f"❌ APIError на попытке {attempt} (за {elapsed:.1f} сек): {e}")
+      if attempt < retries:
+        time.sleep(delay)
+      else:
+        return f"Ошибка Gemini API: {e}"
+
+    except Exception as e:
+      elapsed = time.time() - t0
+      log(f"❌ Неожиданная ошибка на попытке {attempt} (за {elapsed:.1f} сек): {e}")
+      if attempt < retries:
+        time.sleep(delay)
+      else:
+        return f"Произошла ошибка при обращении к модели: {e}"
+
+  return "Не удалось получить ответ после нескольких попыток."
+
+
+# === ТВОИ КОМАНДЫ И ОБРАБОТЧИКИ ===
+@bot.message_handler(commands=["start", "help"])
+def handle_start(message):
+  if not check_access(message):
+    return
+  bot.reply_to(
+      message,
+      "Бот запущен и подключён к Gemini с поиском Google. Напиши запрос.",
+  )
+
+
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def handle_text(message):
+  if not check_access(message):
+    return
+
+  user_id = message.from_user.id if message.from_user else 0
+  text = (message.text or "").strip()
+  if not text:
+    return
+
+  log(f"📩 Входящее сообщение от user_id={user_id}: '{text}'")
+  placeholder = bot.reply_to(message, "Думаю...")
+
+  def worker():
+    reply_text = ask_gemini(text)
+    send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+
+  threading.Thread(target=worker, daemon=True).start()
 
 
 def run_flask():
-    app.run(host="0.0.0.0", port=10000)
+  log(f"🌐 Запускаем Flask на порту {PORT}")
+  app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+
+
+def run_polling():
+  log("🔄 Сбрасываем вебхуки и запускаем пуллинг...")
+  try:
+    bot.remove_webhook()
+  except Exception as e:
+    log(f"⚠️ Ошибка при удалении вебхука: {e}")
+
+  while True:
+    try:
+      bot.infinity_polling(timeout=30, long_polling_timeout=20, skip_pending=True)
+    except Exception as e:
+      log(f"⚠️ Ошибка пуллинга: {e}")
+      time.sleep(3)
 
 
 if __name__ == "__main__":
-    log("⏳ Ожидание завершения предыдущих сессий...")
-    time.sleep(3)
-
-    log("🔄 Сбрасываем вебхуки и запускаем пуллинг...")
-    bot.remove_webhook()
-    try:
-        bot.delete_webhook(drop_pending_updates=True)
-    except Exception as e:
-        log(f"⚠️ Ошибка при удалении вебхука: {e}")
-
-    t_flask = Thread(target=run_flask, daemon=True)
-    t_flask.start()
-    log("🌐 Flask запущен на порту 10000")
-
-    offset = 0
-    while True:
-        try:
-            updates = bot.get_updates(offset=offset, timeout=20)
-            for update in updates:
-                offset = update.update_id + 1
-                bot.process_new_updates([update])
-        except Exception as e:
-            log(f"⚠️ Ошибка пуллинга: {e}")
-            time.sleep(3)
+  threading.Thread(target=run_flask, daemon=True).start()
+  run_polling()
