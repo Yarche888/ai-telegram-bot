@@ -18,16 +18,39 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 PORT = int(os.environ.get("PORT", "10000"))
 TZ_NAME = os.environ.get("TZ", "Europe/Kyiv")
 
+PRIMARY_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL_NAME = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
+
 if not BOT_TOKEN or not GEMINI_KEY:
   raise RuntimeError("Не заданы BOT_TOKEN или GEMINI_API_KEY в переменных окружения")
-
-MODEL_NAME = "gemini-3.5-flash-lite"
 
 SYSTEM_INSTRUCTION = (
     "Ты полезный ассистент в Telegram. Отвечай по делу, понятно и структурированно. "
     "Когда нужна актуальная информация из интернета (погода, цены, наличие товаров, ссылки и обзоры), "
     "используй встроенный поиск Google. Если не можешь оформить заказ напрямую на сайте, "
     "честно скажи об этом и дай конкретные варианты, ссылки или параметры для поиска."
+)
+
+SEARCH_KEYWORDS = (
+    "погод",
+    "цен",
+    "курс",
+    "новост",
+    "найд",
+    "купи",
+    "наличи",
+    "обзор",
+    "сравн",
+    "актуальн",
+    "сегодня",
+    "сейчас",
+    "расписан",
+    "матч",
+    "счет",
+    "счёт",
+    "ссылк",
+    "где купить",
+    "сколько стоит",
 )
 
 
@@ -37,17 +60,13 @@ def log(msg: str):
   print(f"[{ts}] {msg}", flush=True)
 
 
-# Инициализируем клиент Gemini без кастомного timeout в http_options
 client = genai.Client(api_key=GEMINI_KEY)
-
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# Инициализируем планировщик для будильников и напоминаний
 tz = pytz.timezone(TZ_NAME)
 scheduler = BackgroundScheduler(timezone=tz)
 scheduler.start()
 
-# Flask-приложение для keep-alive / healthcheck на Render
 app = Flask(__name__)
 
 
@@ -125,56 +144,96 @@ def extract_grounding_links(response) -> list[str]:
   return links
 
 
-def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
-  """Запрос к Gemini с подключённым поиском Google и ретраями."""
-  log(
-      f"➡️ Старт ask_gemini (модель: {MODEL_NAME}, длина промпта:"
-      f" {len(prompt_text)} символов)"
+def needs_search(prompt_text: str) -> bool:
+  """Определяет, нужен ли для запроса поиск Google."""
+  q = prompt_text.lower().strip()
+  if len(q) <= 12 and not any(k in q for k in SEARCH_KEYWORDS):
+    return False
+  return any(k in q for k in SEARCH_KEYWORDS) or ("?" in q and len(q) > 25)
+
+
+def is_quota_error(err: Exception) -> bool:
+  """Проверяет, связана ли ошибка с исчерпанием квоты (429 RESOURCE_EXHAUSTED)."""
+  err_str = str(err)
+  return (
+      getattr(err, "code", None) == 429
+      or "429" in err_str
+      or "RESOURCE_EXHAUSTED" in err_str
   )
 
+
+def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
+  """Запрос к Gemini с умным подключением Google Search и защитой от лишних 429."""
+  use_search = needs_search(prompt_text)
   config = types.GenerateContentConfig(
       system_instruction=SYSTEM_INSTRUCTION,
-      tools=[types.Tool(google_search=types.GoogleSearch())],
+      tools=[types.Tool(google_search=types.GoogleSearch())] if use_search else [],
   )
 
-  for attempt in range(1, retries + 1):
-    t0 = time.time()
-    try:
-      log(
-          f"📡 Попытка {attempt}/{retries}: вызываем"
-          " client.models.generate_content..."
-      )
-      response = client.models.generate_content(
-          model=MODEL_NAME,
-          contents=prompt_text,
-          config=config,
-      )
-      elapsed = time.time() - t0
-      answer = (response.text or "").strip()
-      sources = extract_grounding_links(response)
-      if sources:
-        answer = f"{answer}\n\nИсточники:\n" + "\n".join(sources[:5])
+  models_to_try = [PRIMARY_MODEL_NAME]
+  if FALLBACK_MODEL_NAME and FALLBACK_MODEL_NAME != PRIMARY_MODEL_NAME:
+    models_to_try.append(FALLBACK_MODEL_NAME)
 
-      log(f"✅ Ответ получен за {elapsed:.1f} сек (длина: {len(answer)} символов)")
-      return answer or "Модель вернула пустой ответ."
+  last_error = None
 
-    except APIError as e:
-      elapsed = time.time() - t0
-      log(f"❌ APIError на попытке {attempt} (за {elapsed:.1f} сек): {e}")
-      if attempt < retries:
-        time.sleep(delay)
-      else:
-        return f"Ошибка Gemini API: {e}"
+  for model_name in models_to_try:
+    log(
+        f"➡️ Старт ask_gemini (модель: {model_name}, поиск: {use_search}, "
+        f"длина промпта: {len(prompt_text)} символов)"
+    )
+    for attempt in range(1, retries + 1):
+      t0 = time.time()
+      try:
+        log(
+            f"📡 Попытка {attempt}/{retries} [{model_name}]: вызываем"
+            " client.models.generate_content..."
+        )
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt_text,
+            config=config,
+        )
+        elapsed = time.time() - t0
+        answer = (response.text or "").strip()
+        sources = extract_grounding_links(response) if use_search else []
+        if sources:
+          answer = f"{answer}\n\nИсточники:\n" + "\n".join(sources[:5])
 
-    except Exception as e:
-      elapsed = time.time() - t0
-      log(f"❌ Неожиданная ошибка на попытке {attempt} (за {elapsed:.1f} сек): {e}")
-      if attempt < retries:
-        time.sleep(delay)
-      else:
-        return f"Произошла ошибка при обращении к модели: {e}"
+        log(
+            f"✅ Ответ получен за {elapsed:.1f} сек (длина: {len(answer)}"
+            " символов)"
+        )
+        return answer or "Модель вернула пустой ответ."
 
-  return "Не удалось получить ответ после нескольких попыток."
+      except APIError as e:
+        elapsed = time.time() - t0
+        last_error = e
+        log(
+            f"❌ APIError на попытке {attempt} [{model_name}] (за"
+            f" {elapsed:.1f} сек): {e}"
+        )
+        if is_quota_error(e):
+          break
+        if attempt < retries:
+          time.sleep(delay)
+
+      except Exception as e:
+        elapsed = time.time() - t0
+        last_error = e
+        log(
+            f"❌ Неожиданная ошибка на попытке {attempt} [{model_name}] (за"
+            f" {elapsed:.1f} сек): {e}"
+        )
+        if is_quota_error(e):
+          break
+        if attempt < retries:
+          time.sleep(delay)
+
+  return (
+      "Сейчас исчерпан лимит запросов (429 RESOURCE_EXHAUSTED) по доступным"
+      " моделям бесплатного уровня Gemini API. Попробуй чуть позже или проверь"
+      f" квоты в Google AI Studio.\n\nДетали: {last_error}"
+  )
 
 
 # === ТВОИ КОМАНДЫ И ОБРАБОТЧИКИ ===
@@ -222,7 +281,9 @@ def run_polling():
 
   while True:
     try:
-      bot.infinity_polling(timeout=30, long_polling_timeout=20, skip_pending=True)
+      bot.infinity_polling(
+          timeout=30, long_polling_timeout=20, skip_pending=True
+      )
     except Exception as e:
       log(f"⚠️ Ошибка пуллинга: {e}")
       time.sleep(3)
