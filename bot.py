@@ -243,8 +243,3 @@ if __name__ == "__main__":
         except Exception as e:
             log(f"⚠️ Ошибка пуллинга: {e}")
             time.sleep(3)
-      
-
-    
-      
-   
