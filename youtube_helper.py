@@ -1,3 +1,4 @@
+import os
 import re
 from typing import Optional
 
@@ -7,6 +8,7 @@ from youtube_transcript_api._errors import (
     TranscriptsDisabled,
     VideoUnavailable,
 )
+from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
 
 YOUTUBE_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.|m\.|music\.)?"
@@ -20,14 +22,34 @@ def extract_youtube_video_id(text: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _build_proxy_config(proxy_url: Optional[str] = None):
+    clean_url = (
+        proxy_url if proxy_url is not None else os.environ.get("YOUTUBE_PROXY_URL", "")
+    ).strip()
+    if clean_url:
+        return GenericProxyConfig(http_url=clean_url, https_url=clean_url)
+
+    ws_user = os.environ.get("WEBSHARE_PROXY_USERNAME", "").strip()
+    ws_pass = os.environ.get("WEBSHARE_PROXY_PASSWORD", "").strip()
+    if ws_user and ws_pass:
+        return WebshareProxyConfig(
+            proxy_username=ws_user,
+            proxy_password=ws_pass,
+        )
+
+    return None
+
+
 def fetch_youtube_transcript(
     video_id: str,
     languages: tuple[str, ...] = ("uk", "ru", "en"),
     max_chars: int = 18000,
+    proxy_url: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Возвращает (текст_с_таймкодами, ошибка). Не падает на длинных видео."""
     try:
-        ytt_api = YouTubeTranscriptApi()
+        proxy_config = _build_proxy_config(proxy_url=proxy_url)
+        ytt_api = YouTubeTranscriptApi(proxy_config=proxy_config)
         transcript = ytt_api.fetch(video_id, languages=list(languages))
 
         lines: list[str] = []
