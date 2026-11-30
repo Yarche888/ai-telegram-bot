@@ -16,8 +16,11 @@ YOUTUBE_URL_RE = re.compile(
     r"([A-Za-z0-9_-]{11})"
 )
 
-SUPADATA_API_KEY = os.environ.get("SUPADATA_API_KEY", "").strip()
 SUPADATA_TRANSCRIPT_URL = "https://api.supadata.ai/v1/transcript"
+
+
+def _get_supadata_api_key() -> str:
+    return os.environ.get("SUPADATA_API_KEY", "").strip()
 
 
 def extract_youtube_video_id(text: str) -> Optional[str]:
@@ -51,60 +54,65 @@ def _fetch_via_supadata(
     languages: tuple[str, ...],
     max_chars: int,
 ) -> tuple[Optional[str], Optional[str]]:
+    api_key = _get_supadata_api_key()
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
-    headers = {"x-api-key": SUPADATA_API_KEY}
+    headers = {"x-api-key": api_key}
+    params = {
+        "url": watch_url,
+        "mode": "auto",
+    }
+    if languages:
+        params["lang"] = languages[0]
 
-    for lang in (*languages, None):
-        params = {"url": watch_url}
-        if lang:
-            params["lang"] = lang
+    try:
+        resp = requests.get(
+            SUPADATA_TRANSCRIPT_URL,
+            headers=headers,
+            params=params,
+            timeout=20,
+        )
+    except Exception as exc:
+        return None, f"Ошибка запроса к внешнему API субтитров: {exc}"
 
-        try:
-            resp = requests.get(
-                SUPADATA_TRANSCRIPT_URL,
-                headers=headers,
-                params=params,
-                timeout=20,
-            )
-        except Exception as exc:
-            return None, f"Ошибка запроса к внешнему API субтитров: {exc}"
+    if resp.status_code == 404:
+        return None, "У этого видео нет доступных субтитров."
+    if resp.status_code in (401, 403):
+        return None, "Неверный или неактивный ключ SUPADATA_API_KEY."
+    if resp.status_code == 429:
+        return None, "Превышен лимит запросов у внешнего API субтитров."
+    if resp.status_code >= 400:
+        return None, f"Внешний API субтитров вернул ошибку {resp.status_code}."
 
-        if resp.status_code == 404:
-            continue
-        if resp.status_code in (401, 403):
-            return None, "Неверный или неактивный ключ SUPADATA_API_KEY."
-        if resp.status_code == 429:
-            return None, "Превышен лимит запросов у внешнего API субтитров."
-        if resp.status_code >= 400:
-            return None, f"Внешний API субтитров вернул ошибку {resp.status_code}."
-
+    try:
         data = resp.json() if resp.content else {}
-        content = data.get("content")
+    except ValueError:
+        return None, "Внешний API субтитров вернул некорректный ответ."
 
-        if isinstance(content, str):
-            formatted = _format_transcript_text(content, max_chars)
-            if formatted:
-                return formatted, None
+    content = data.get("content")
+    if isinstance(content, str):
+        formatted = _format_transcript_text(content, max_chars)
+        if formatted:
+            return formatted, None
 
-        if isinstance(content, list):
-            lines: list[str] = []
-            for seg in content:
-                if not isinstance(seg, dict):
-                    continue
-                snippet = " ".join((seg.get("text") or "").split())
-                if not snippet:
-                    continue
-                offset_ms = seg.get("offset")
-                start_sec = (
-                    (float(offset_ms) / 1000.0)
-                    if offset_ms is not None
-                    else float(seg.get("start") or 0)
-                )
-                lines.append(f"[{_format_ts(start_sec)}] {snippet}")
+    if isinstance(content, list):
+        lines: list[str] = []
+        for seg in content:
+            if not isinstance(seg, dict):
+                continue
+            snippet = " ".join((seg.get("text") or "").split())
+            if not snippet:
+                continue
+            offset_ms = seg.get("offset")
+            start_sec = (
+                (float(offset_ms) / 1000.0)
+                if offset_ms is not None
+                else float(seg.get("start") or 0)
+            )
+            lines.append(f"[{_format_ts(start_sec)}] {snippet}")
 
-            formatted = _format_transcript_text("\n".join(lines), max_chars)
-            if formatted:
-                return formatted, None
+        formatted = _format_transcript_text("\n".join(lines), max_chars)
+        if formatted:
+            return formatted, None
 
     return None, "У этого видео нет доступных субтитров."
 
@@ -115,7 +123,7 @@ def fetch_youtube_transcript(
     max_chars: int = 18000,
 ) -> tuple[Optional[str], Optional[str]]:
     """Возвращает (текст_с_таймкодами, ошибка). Не падает на длинных видео."""
-    if SUPADATA_API_KEY:
+    if _get_supadata_api_key():
         return _fetch_via_supadata(video_id, languages=languages, max_chars=max_chars)
 
     try:
