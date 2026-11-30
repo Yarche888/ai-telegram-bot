@@ -479,7 +479,6 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
 
 
 # === КОМАНДЫ И ОБРАБОТЧИКИ ===
-# === КОМАНДЫ И ОБРАБОТЧИКИ ===
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
   if not check_access(message):
