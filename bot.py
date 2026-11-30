@@ -3,7 +3,6 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta
-
 from apscheduler.schedulers.background import BackgroundScheduler
 from ddgs import DDGS
 from flask import Flask
