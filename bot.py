@@ -46,16 +46,25 @@ SYSTEM_INSTRUCTION = (
     " конкретной страницы вызывай read_url — выбирай только 1–2 самые"
     " релевантные ссылки, не читай всё подряд. Не делай лишних повторных"
     " вызовов инструментов, если данных уже достаточно для ответа. Никогда не"
-    " выдумывай факты, ссылки, характеристики или цены: опирайся только на"
+    " выдумывай факты, характеристики или цены: опирайся только на"
     " полученные данные и честно указывай ограничения или неподтверждённые"
-    " детали. Для аналитики и разборов структурируй ответ: краткий вывод,"
-    " ключевые факты/сравнение, риски или ограничения. Для товарных или"
-    " ценовых запросов (например, подбор техники или объявлений) давай"
-    " ориентиры и найденные варианты, но прямо предупреждай, что актуальную"
-    " цену и наличие нужно проверять на странице магазина/площадки. Когда"
-    " пользователь просит напомнить о чём-то в определённое время или дату,"
-    " вызывай schedule_reminder, передавая точное локальное время в формате"
-    " 'YYYY-MM-DD HH:MM' с учётом текущего времени."
+    " детали. Никогда не придумывай, не дописывай и не изменяй ссылки вручную"
+    " — используй только точные URL, которые вернул web_search или read_url."
+    " Если точных ссылок на конкретные объявления или товары не найдено, честно"
+    " напиши об этом вместо подстановки самодельных URL. Для аналитики и"
+    " разборов структурируй ответ: краткий вывод, ключевые факты/сравнение,"
+    " риски или ограничения. Для товарных или ценовых запросов (например,"
+    " подбор техники или объявлений) давай ориентиры и найденные варианты, но"
+    " прямо предупреждай, что актуальную цену и наличие нужно проверять на"
+    " странице магазина/площадки. При анализе прикреплённых фотографий"
+    " внимательно описывай то, что реально видно на изображении, не додумывая"
+    " скрытые детали. При обработке голосовых сообщений внимательно пойми"
+    " сказанное, при необходимости выполни просьбу (включая поиск или постановку"
+    " напоминания) и ответь по существу; если речь неразборчива или смысл"
+    " неоднозначен, честно скажи об этом. Когда пользователь просит напомнить"
+    " о чём-то в определённое время или дату, вызывай schedule_reminder,"
+    " передавая точное локальное время в формате 'YYYY-MM-DD HH:MM' с учётом"
+    " текущего времени."
 )
 
 _CACHE: dict[str, tuple[float, str]] = {}
@@ -374,12 +383,36 @@ def schedule_reminder(reminder_text: str, run_at_local: str) -> str:
   return f"Напоминание успешно запланировано на {formatted}: «{reminder_text.strip()}»."
 
 
-def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
-  """Запрос к Gemini с инструментами web_search, read_url и schedule_reminder."""
+def ask_gemini(
+    prompt_text: str,
+    retries: int = 2,
+    delay: int = 2,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
+    audio_bytes: bytes | None = None,
+    audio_mime: str = "audio/ogg",
+) -> str:
+  """Запрос к Gemini (текст, фото и/или голос) с инструментами web_search, read_url и schedule_reminder."""
   now_str = datetime.now(tz).strftime("%Y-%m-%d %H:%M (%A)")
   enriched_prompt = (
       f"[Текущее локальное время ({TZ_NAME}): {now_str}]\n\n{prompt_text}"
   )
+
+  contents: list | str
+  media_parts: list = []
+  if image_bytes:
+    media_parts.append(
+        types.Part.from_bytes(data=image_bytes, mime_type=image_mime)
+    )
+  if audio_bytes:
+    media_parts.append(
+        types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime)
+    )
+
+  if media_parts:
+    contents = [*media_parts, enriched_prompt]
+  else:
+    contents = enriched_prompt
 
   tool_calls_count = 0
 
@@ -420,12 +453,17 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
     models_to_try.append(FALLBACK_MODEL_NAME)
 
   last_error = None
+  media_label = (
+      "фото+голос"
+      if (image_bytes and audio_bytes)
+      else ("фото" if image_bytes else ("голос" if audio_bytes else "нет"))
+  )
 
   for model_name in models_to_try:
     tool_calls_count = 0
     log(
-        f"➡️ Старт ask_gemini (модель: {model_name}, длина промпта:"
-        f" {len(enriched_prompt)} символов)"
+        f"➡️ Старт ask_gemini (модель: {model_name}, медиа: {media_label},"
+        f" длина промпта: {len(enriched_prompt)} символов)"
     )
     for attempt in range(1, retries + 1):
       t0 = time.time()
@@ -436,7 +474,7 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
         )
         response = client.models.generate_content(
             model=model_name,
-            contents=enriched_prompt,
+            contents=contents,
             config=config,
         )
         elapsed = time.time() - t0
@@ -486,8 +524,78 @@ def handle_start(message):
   bot.reply_to(
       message,
       "Бот запущен: умеет искать актуальную информацию, читать страницы для"
-      " ресерча и аналитики, а также ставить напоминания по времени.",
+      " ресерча и аналитики, разбирать фото и голосовые сообщения, а также"
+      " ставить напоминания по времени.",
   )
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_photo(message):
+  if not check_access(message):
+    return
+
+  user_id = message.from_user.id if message.from_user else 0
+  caption = (message.caption or "").strip()
+  prompt = (
+      caption if caption else "Что изображено на фото? Опиши кратко и по делу."
+  )
+
+  if not message.photo:
+    return
+
+  log(f"🖼️ Входящее фото от user_id={user_id}, подпись: '{caption}'")
+  placeholder = bot.reply_to(message, "Смотрю фото...")
+
+  def worker():
+    try:
+      file_info = bot.get_file(message.photo[-1].file_id)
+      img_bytes = bot.download_file(file_info.file_path)
+      mime = "image/jpeg"
+      if file_info.file_path and file_info.file_path.lower().endswith(".png"):
+        mime = "image/png"
+      elif file_info.file_path and file_info.file_path.lower().endswith(
+          ".webp"
+      ):
+        mime = "image/webp"
+      reply_text = ask_gemini(prompt, image_bytes=img_bytes, image_mime=mime)
+    except Exception as e:
+      log(f"❌ Ошибка при обработке фото: {e}")
+      reply_text = f"Не удалось обработать фото: {e}"
+    send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+
+  threading.Thread(target=worker, daemon=True).start()
+
+
+@bot.message_handler(content_types=["voice"])
+def handle_voice(message):
+  if not check_access(message):
+    return
+
+  user_id = message.from_user.id if message.from_user else 0
+  if not message.voice:
+    return
+
+  duration = message.voice.duration or 0
+  log(f"🎙️ Входящее голосовое от user_id={user_id}, длительность: {duration}с")
+  placeholder = bot.reply_to(message, "Слушаю голосовое...")
+
+  def worker():
+    try:
+      file_info = bot.get_file(message.voice.file_id)
+      audio_bytes = bot.download_file(file_info.file_path)
+      mime = message.voice.mime_type or "audio/ogg"
+      prompt = (
+          "Послушай голосовое сообщение. Если в нём есть вопрос, задача или"
+          " просьба поставить напоминание — выполни её и ответь по делу. Если"
+          " нужно, кратко зафиксируй суть сказанного."
+      )
+      reply_text = ask_gemini(prompt, audio_bytes=audio_bytes, audio_mime=mime)
+    except Exception as e:
+      log(f"❌ Ошибка при обработке голосового сообщения: {e}")
+      reply_text = f"Не удалось обработать голосовое сообщение: {e}"
+    send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+
+  threading.Thread(target=worker, daemon=True).start()
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
