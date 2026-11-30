@@ -485,4 +485,53 @@ def handle_start(message):
     return
   bot.reply_to(
       message,
-      "Бот запущен: умеет искать
+      "Бот запущен: умеет искать актуальную информацию, читать страницы для"
+      " ресерча и аналитики, а также ставить напоминания по времени.",
+  )
+
+
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def handle_text(message):
+  if not check_access(message):
+    return
+
+  user_id = message.from_user.id if message.from_user else 0
+  text = (message.text or "").strip()
+  if not text:
+    return
+
+  log(f"📩 Входящее сообщение от user_id={user_id}: '{text}'")
+  placeholder = bot.reply_to(message, "Думаю...")
+
+  def worker():
+    reply_text = ask_gemini(text)
+    send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+
+  threading.Thread(target=worker, daemon=True).start()
+
+
+def run_flask():
+  log(f"🌐 Запускаем Flask на порту {PORT}")
+  app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+
+
+def run_polling():
+  log("🔄 Сбрасываем вебхуки и запускаем пуллинг...")
+  try:
+    bot.remove_webhook()
+  except Exception as e:
+    log(f"⚠️ Ошибка при удалении вебхука: {e}")
+
+  while True:
+    try:
+      bot.infinity_polling(
+          timeout=30, long_polling_timeout=20, skip_pending=True
+      )
+    except Exception as e:
+      log(f"⚠️ Ошибка пуллинга: {e}")
+      time.sleep(3)
+
+
+if __name__ == "__main__":
+  threading.Thread(target=run_flask, daemon=True).start()
+  run_polling()
