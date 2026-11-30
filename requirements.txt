@@ -1,5 +1,6 @@
 pytelegrambotapi==4.14.0
 google-genai
+tavily-python
 requests==2.31.0
 flask
 apscheduler
