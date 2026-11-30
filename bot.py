@@ -12,7 +12,6 @@ from google.genai.errors import APIError
 import pytz
 import requests
 import telebot
-
 try:
     from tavily import TavilyClient
 except ImportError:
