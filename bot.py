@@ -1,56 +1,46 @@
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from ddgs import DDGS
 from flask import Flask
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 import pytz
+import requests
 import telebot
 
 # Загружаем переменные окружения
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 USER_ID = int(os.environ.get("USER_ID", "0"))
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 TZ_NAME = os.environ.get("TZ", "Europe/Kyiv")
 
 PRIMARY_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-FALLBACK_MODEL_NAME = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
-
-if not BOT_TOKEN or not GEMINI_KEY:
-  raise RuntimeError("Не заданы BOT_TOKEN или GEMINI_API_KEY в переменных окружения")
-
-SYSTEM_INSTRUCTION = (
-    "Ты полезный ассистент в Telegram. Отвечай по делу, понятно и структурированно. "
-    "Когда нужна актуальная информация из интернета (погода, цены, наличие товаров, ссылки и обзоры), "
-    "используй встроенный поиск Google. Если не можешь оформить заказ напрямую на сайте, "
-    "честно скажи об этом и дай конкретные варианты, ссылки или параметры для поиска."
+FALLBACK_MODEL_NAME = os.environ.get(
+    "GEMINI_FALLBACK_MODEL", "gemini-3.8-flash"
 )
 
-SEARCH_KEYWORDS = (
-    "погод",
-    "цен",
-    "курс",
-    "новост",
-    "найд",
-    "купи",
-    "наличи",
-    "обзор",
-    "сравн",
-    "актуальн",
-    "сегодня",
-    "сейчас",
-    "расписан",
-    "матч",
-    "счет",
-    "счёт",
-    "ссылк",
-    "где купить",
-    "сколько стоит",
+if not BOT_TOKEN or not GEMINI_KEY:
+  raise RuntimeError(
+      "Не заданы BOT_TOKEN или GEMINI_API_KEY в переменных окружения"
+  )
+
+SYSTEM_INSTRUCTION = (
+    "Ты полезный ИИ-ассистент в Telegram. Отвечай по делу, понятно и"
+    " структурированно. Когда нужна актуальная информация из интернета"
+    " (погода, цены, наличие товаров, ссылки, обзоры, расписания, новости),"
+    " вызывай инструмент web_search. Когда пользователь просит напомнить о чём-то"
+    " в определённое время или дату, вызывай инструмент schedule_reminder,"
+    " передавая точное локальное время в формате 'YYYY-MM-DD HH:MM' с учётом"
+    " текущего времени. Если не можешь оформить заказ напрямую на сайте,"
+    " честно скажи об этом и дай конкретные варианты, ссылки или параметры для"
+    " поиска."
 )
 
 
@@ -122,36 +112,6 @@ def send_long_reply(chat_id: int, placeholder_msg_id: int, text: str):
     bot.send_message(chat_id, extra)
 
 
-def extract_grounding_links(response) -> list[str]:
-  """Достаёт уникальные ссылки из метаданных Google Search Grounding, если они есть."""
-  links = []
-  seen = set()
-  try:
-    candidates = getattr(response, "candidates", None) or []
-    for cand in candidates:
-      meta = getattr(cand, "grounding_metadata", None)
-      chunks = getattr(meta, "grounding_chunks", None) or []
-      for ch in chunks:
-        web = getattr(ch, "web", None)
-        uri = getattr(web, "uri", None) if web else None
-        title = getattr(web, "title", None) if web else None
-        if uri and uri not in seen:
-          seen.add(uri)
-          label = title.strip() if title else uri
-          links.append(f"• {label}: {uri}")
-  except Exception as e:
-    log(f"⚠️ Не удалось извлечь ссылки поиска: {e}")
-  return links
-
-
-def needs_search(prompt_text: str) -> bool:
-  """Определяет, нужен ли для запроса поиск Google."""
-  q = prompt_text.lower().strip()
-  if len(q) <= 12 and not any(k in q for k in SEARCH_KEYWORDS):
-    return False
-  return any(k in q for k in SEARCH_KEYWORDS) or ("?" in q and len(q) > 25)
-
-
 def is_quota_error(err: Exception) -> bool:
   """Проверяет, связана ли ошибка с исчерпанием квоты (429 RESOURCE_EXHAUSTED)."""
   err_str = str(err)
@@ -162,12 +122,125 @@ def is_quota_error(err: Exception) -> bool:
   )
 
 
+def _search_brave(query: str, count: int = 5) -> list[str]:
+  resp = requests.get(
+      "https://api.search.brave.com/res/v1/web/search",
+      headers={
+          "Accept": "application/json",
+          "X-Subscription-Token": BRAVE_API_KEY,
+      },
+      params={"q": query, "count": count},
+      timeout=12,
+  )
+  resp.raise_for_status()
+  items = resp.json().get("web", {}).get("results", []) or []
+  lines = []
+  for item in items[:count]:
+    title = (item.get("title") or "").strip()
+    desc = (item.get("description") or "").strip()
+    url = (item.get("url") or "").strip()
+    lines.append(f"- {title}: {desc} ({url})")
+  return lines
+
+
+def _search_ddg(query: str, count: int = 5) -> list[str]:
+  lines = []
+  with DDGS() as ddgs:
+    results = list(ddgs.text(query, max_results=count))
+  for item in results[:count]:
+    title = (item.get("title") or "").strip()
+    body = (item.get("body") or "").strip()
+    href = (item.get("href") or "").strip()
+    lines.append(f"- {title}: {body} ({href})")
+  return lines
+
+
+def web_search(query: str) -> str:
+  """Ищет актуальную информацию в интернете в обход встроенного Google Search Grounding."""
+  log(f"🔎 Вызов инструмента web_search(query='{query}')")
+  lines: list[str] = []
+
+  if BRAVE_API_KEY:
+    try:
+      lines = _search_brave(query, count=5)
+      log(f"✅ Brave Search вернул {len(lines)} результатов")
+    except Exception as e:
+      log(f"⚠️ Ошибка Brave Search ({e}), пробуем резервный DuckDuckGo...")
+
+  if not lines:
+    try:
+      lines = _search_ddg(query, count=5)
+      log(f"✅ DuckDuckGo вернул {len(lines)} результатов")
+    except Exception as e:
+      log(f"❌ Ошибка резервного поиска DuckDuckGo: {e}")
+      return (
+          "Не удалось выполнить поиск в интернете из-за временной ошибки"
+          " поискового провайдера."
+      )
+
+  if not lines:
+    return "По этому запросу ничего не найдено."
+
+  return "Результаты поиска:\n" + "\n".join(lines)
+
+
+def deliver_reminder(target_chat_id: int, reminder_text: str):
+  """Отправляет сработавшее напоминание в Telegram."""
+  log(
+      f"⏰ Сработало напоминание для chat_id={target_chat_id}: '{reminder_text}'"
+  )
+  try:
+    bot.send_message(target_chat_id, f"🔔 Напоминание: {reminder_text}")
+  except Exception as e:
+    log(f"❌ Не удалось отправить напоминание: {e}")
+
+
+def schedule_reminder(reminder_text: str, run_at_local: str) -> str:
+  """Планирует напоминание на дату и время в формате 'YYYY-MM-DD HH:MM' по часовому поясу бота."""
+  log(
+      f"🗓️ Вызов schedule_reminder(text='{reminder_text}',"
+      f" run_at='{run_at_local}')"
+  )
+  target_chat_id = USER_ID if USER_ID != 0 else 0
+  if target_chat_id == 0:
+    return (
+        "Не задан USER_ID в переменных окружения, некуда отправить напоминание."
+    )
+
+  try:
+    naive_dt = datetime.strptime(run_at_local.strip(), "%Y-%m-%d %H:%M")
+    aware_dt = tz.localize(naive_dt)
+  except ValueError:
+    return (
+        "Ошибка формата даты. Передай дату и время строго в формате 'YYYY-MM-DD"
+        " HH:MM'."
+    )
+
+  now_local = datetime.now(tz)
+  if aware_dt <= now_local:
+    aware_dt = now_local + timedelta(minutes=1)
+
+  job = scheduler.add_job(
+      deliver_reminder,
+      trigger="date",
+      run_date=aware_dt,
+      args=[target_chat_id, reminder_text.strip()],
+  )
+  formatted = aware_dt.strftime("%d.%m.%Y в %H:%M")
+  log(f"✅ Напоминание поставлено (job_id={job.id}) на {formatted}")
+  return f"Напоминание успешно запланировано на {formatted}: «{reminder_text.strip()}»."
+
+
 def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
-  """Запрос к Gemini с умным подключением Google Search и защитой от лишних 429."""
-  use_search = needs_search(prompt_text)
+  """Запрос к Gemini с инструментами web_search и schedule_reminder (без встроенного google_search)."""
+  now_str = datetime.now(tz).strftime("%Y-%m-%d %H:%M (%A)")
+  enriched_prompt = (
+      f"[Текущее локальное время ({TZ_NAME}): {now_str}]\n\n{prompt_text}"
+  )
+
   config = types.GenerateContentConfig(
       system_instruction=SYSTEM_INSTRUCTION,
-      tools=[types.Tool(google_search=types.GoogleSearch())] if use_search else [],
+      tools=[web_search, schedule_reminder],
   )
 
   models_to_try = [PRIMARY_MODEL_NAME]
@@ -178,8 +251,8 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
 
   for model_name in models_to_try:
     log(
-        f"➡️ Старт ask_gemini (модель: {model_name}, поиск: {use_search}, "
-        f"длина промпта: {len(prompt_text)} символов)"
+        f"➡️ Старт ask_gemini (модель: {model_name}, длина промпта:"
+        f" {len(enriched_prompt)} символов)"
     )
     for attempt in range(1, retries + 1):
       t0 = time.time()
@@ -190,15 +263,11 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
         )
         response = client.models.generate_content(
             model=model_name,
-            contents=prompt_text,
+            contents=enriched_prompt,
             config=config,
         )
         elapsed = time.time() - t0
         answer = (response.text or "").strip()
-        sources = extract_grounding_links(response) if use_search else []
-        if sources:
-          answer = f"{answer}\n\nИсточники:\n" + "\n".join(sources[:5])
-
         log(
             f"✅ Ответ получен за {elapsed:.1f} сек (длина: {len(answer)}"
             " символов)"
@@ -230,20 +299,21 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
           time.sleep(delay)
 
   return (
-      "Сейчас исчерпан лимит запросов (429 RESOURCE_EXHAUSTED) по доступным"
-      " моделям бесплатного уровня Gemini API. Попробуй чуть позже или проверь"
-      f" квоты в Google AI Studio.\n\nДетали: {last_error}"
+      "Не удалось получить ответ от Gemini API по настроенным моделям."
+      f" Попробуй чуть позже или проверь квоты в Google AI Studio.\n\nДетали:"
+      f" {last_error}"
   )
 
 
-# === ТВОИ КОМАНДЫ И ОБРАБОТЧИКИ ===
+# === КОМАНДЫ И ОБРАБОТЧИКИ ===
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
   if not check_access(message):
     return
   bot.reply_to(
       message,
-      "Бот запущен и подключён к Gemini с поиском Google. Напиши запрос.",
+      "Бот запущен: умеет искать актуальную информацию через внешний поиск и"
+      " ставить напоминания по времени.",
   )
 
 
