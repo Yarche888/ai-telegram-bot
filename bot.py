@@ -1,16 +1,145 @@
+import os
 import re
+import threading
+import time
+from datetime import datetime, timedelta
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from ddgs import DDGS
+from flask import Flask
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
+import pytz
+import requests
+import telebot
 
 try:
   from tavily import TavilyClient
 except ImportError:
   TavilyClient = None
 
+# Загружаем переменные окружения
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+USER_ID = int(os.environ.get("USER_ID", "0"))
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
+BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "").strip()
+PORT = int(os.environ.get("PORT", "10000"))
+TZ_NAME = os.environ.get("TZ", "Europe/Kyiv")
+
+PRIMARY_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL_NAME = os.environ.get(
+    "GEMINI_FALLBACK_MODEL", "gemini-3.8-flash"
+)
+
+if not BOT_TOKEN or not GEMINI_KEY:
+  raise RuntimeError(
+      "Не заданы BOT_TOKEN или GEMINI_API_KEY в переменных окружения"
+  )
+
+SYSTEM_INSTRUCTION = (
+    "Ты полезный ИИ-ассистент и аналитик в Telegram. Отвечай по делу,"
+    " понятно и структурированно. Для актуальной информации, ресерча тем,"
+    " обзоров и аналитики вызывай web_search (параметр deep=True используй"
+    " только при сложном анализе или сравнении). Для углублённого чтения"
+    " конкретной страницы вызывай read_url — выбирай только 1–2 самые"
+    " релевантные ссылки, не читай всё подряд. Не делай лишних повторных"
+    " вызовов инструментов, если данных уже достаточно для ответа. Никогда не"
+    " выдумывай факты, ссылки, характеристики или цены: опирайся только на"
+    " полученные данные и честно указывай ограничения или неподтверждённые"
+    " детали. Для аналитики и разборов структурируй ответ: краткий вывод,"
+    " ключевые факты/сравнение, риски или ограничения. Для товарных или"
+    " ценовых запросов (например, подбор техники или объявлений) давай"
+    " ориентиры и найденные варианты, но прямо предупреждай, что актуальную"
+    " цену и наличие нужно проверять на странице магазина/площадки. Когда"
+    " пользователь просит напомнить о чём-то в определённое время или дату,"
+    " вызывай schedule_reminder, передавая точное локальное время в формате"
+    " 'YYYY-MM-DD HH:MM' с учётом текущего времени."
+)
 
 _CACHE: dict[str, tuple[float, str]] = {}
 _CACHE_TTL = 600  # 10 минут
 _MAX_PAGE_CHARS = 6000
 _MAX_TOOL_CALLS_PER_TURN = 4
+
+
+def log(msg: str):
+  """Печатает лог с меткой времени и немедленным сбросом буфера для Render."""
+  ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  print(f"[{ts}] {msg}", flush=True)
+
+
+client = genai.Client(api_key=GEMINI_KEY)
+bot = telebot.TeleBot(BOT_TOKEN)
+
+tz = pytz.timezone(TZ_NAME)
+scheduler = BackgroundScheduler(timezone=tz)
+scheduler.start()
+
+app = Flask(__name__)
+
+
+@app.route("/")
+@app.route("/health")
+def health():
+  return "OK", 200
+
+
+def check_access(message) -> bool:
+  if not message.from_user:
+    return False
+  if USER_ID == 0:
+    return True
+  return message.from_user.id == USER_ID
+
+
+def split_text(text: str, limit: int = 4000) -> list[str]:
+  """Режет длинный ответ на куски под лимит Telegram."""
+  if len(text) <= limit:
+    return [text]
+  chunks = []
+  while text:
+    if len(text) <= limit:
+      chunks.append(text)
+      break
+    cut = text.rfind("\n", 0, limit)
+    if cut == -1:
+      cut = text.rfind(" ", 0, limit)
+    if cut <= 0:
+      cut = limit
+    chunks.append(text[:cut].strip())
+    text = text[cut:].strip()
+  return [c for c in chunks if c]
+
+
+def send_long_reply(chat_id: int, placeholder_msg_id: int, text: str):
+  """Редактирует временное сообщение первым куском и досылает остаток."""
+  parts = split_text(text or "Пустой ответ от модели.")
+  try:
+    bot.edit_message_text(
+        chat_id=chat_id, message_id=placeholder_msg_id, text=parts[0]
+    )
+    log("✉️ Ответ отправлен через edit_message_text")
+  except Exception as e:
+    log(
+        f"⚠️ Не удалось отредактировать сообщение ({e}), отправляем новым"
+        " сообщением"
+    )
+    bot.send_message(chat_id, parts[0])
+
+  for extra in parts[1:]:
+    bot.send_message(chat_id, extra)
+
+
+def is_quota_error(err: Exception) -> bool:
+  """Проверяет, связана ли ошибка с исчерпанием квоты (429 RESOURCE_EXHAUSTED)."""
+  err_str = str(err)
+  return (
+      getattr(err, "code", None) == 429
+      or "429" in err_str
+      or "RESOURCE_EXHAUSTED" in err_str
+  )
 
 
 def _cache_get(key: str) -> str | None:
@@ -38,10 +167,10 @@ def _get_tavily_client():
 
 
 def _search_tavily(query: str, count: int = 5, deep: bool = False) -> list[str]:
-  client = _get_tavily_client()
-  if client is None:
+  tavily_client = _get_tavily_client()
+  if tavily_client is None:
     return []
-  resp = client.search(
+  resp = tavily_client.search(
       query=query,
       search_depth="advanced" if deep else "basic",
       max_results=count,
@@ -163,11 +292,11 @@ def read_url(url: str) -> str:
     return cached
 
   content = ""
-  client = _get_tavily_client()
+  tavily_client = _get_tavily_client()
 
-  if client is not None and hasattr(client, "extract"):
+  if tavily_client is not None and hasattr(tavily_client, "extract"):
     try:
-      ext = client.extract(urls=[clean_url], timeout=12)
+      ext = tavily_client.extract(urls=[clean_url], timeout=12)
       results = (ext or {}).get("results") or []
       if results:
         content = (
@@ -196,6 +325,53 @@ def read_url(url: str) -> str:
   output = f"Источник: {clean_url}\nТекст:\n{content}"
   _cache_set(cache_key, output)
   return output
+
+
+def deliver_reminder(target_chat_id: int, reminder_text: str):
+  """Отправляет сработавшее напоминание в Telegram."""
+  log(
+      f"⏰ Сработало напоминание для chat_id={target_chat_id}: '{reminder_text}'"
+  )
+  try:
+    bot.send_message(target_chat_id, f"🔔 Напоминание: {reminder_text}")
+  except Exception as e:
+    log(f"❌ Не удалось отправить напоминание: {e}")
+
+
+def schedule_reminder(reminder_text: str, run_at_local: str) -> str:
+  """Планирует напоминание на дату и время в формате 'YYYY-MM-DD HH:MM' по часовому поясу бота."""
+  log(
+      f"🗓️ Вызов schedule_reminder(text='{reminder_text}',"
+      f" run_at='{run_at_local}')"
+  )
+  target_chat_id = USER_ID if USER_ID != 0 else 0
+  if target_chat_id == 0:
+    return (
+        "Не задан USER_ID в переменных окружения, некуда отправить напоминание."
+    )
+
+  try:
+    naive_dt = datetime.strptime(run_at_local.strip(), "%Y-%m-%d %H:%M")
+    aware_dt = tz.localize(naive_dt)
+  except ValueError:
+    return (
+        "Ошибка формата даты. Передай дату и время строго в формате 'YYYY-MM-DD"
+        " HH:MM'."
+    )
+
+  now_local = datetime.now(tz)
+  if aware_dt <= now_local:
+    aware_dt = now_local + timedelta(minutes=1)
+
+  job = scheduler.add_job(
+      deliver_reminder,
+      trigger="date",
+      run_date=aware_dt,
+      args=[target_chat_id, reminder_text.strip()],
+  )
+  formatted = aware_dt.strftime("%d.%m.%Y в %H:%M")
+  log(f"✅ Напоминание поставлено (job_id={job.id}) на {formatted}")
+  return f"Напоминание успешно запланировано на {formatted}: «{reminder_text.strip()}»."
 
 
 def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
@@ -267,7 +443,7 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
         answer = (response.text or "").strip()
         log(
             f"✅ Ответ получен за {elapsed:.1f} сек (длина: {len(answer)}"
-            " символов, вызовов инструментов: {tool_calls_count})"
+            f" символов, вызовов инструментов: {tool_calls_count})"
         )
         return answer or "Модель вернула пустой ответ."
 
@@ -300,3 +476,13 @@ def ask_gemini(prompt_text: str, retries: int = 2, delay: int = 2) -> str:
       f" Попробуй чуть позже или проверь квоты в Google AI Studio.\n\nДетали:"
       f" {last_error}"
   )
+
+
+# === КОМАНДЫ И ОБРАБОТЧИКИ ===
+@bot.message_handler(commands=["start", "help"])
+def handle_start(message):
+  if not check_access(message):
+    return
+  bot.reply_to(
+      message,
+      "Бот запущен: умеет искать
