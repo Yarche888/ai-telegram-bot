@@ -3,6 +3,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from ddgs import DDGS
 from flask import Flask
@@ -12,6 +13,9 @@ from google.genai.errors import APIError
 import pytz
 import requests
 import telebot
+
+from youtube_helper import extract_youtube_video_id, fetch_youtube_transcript
+
 try:
     from tavily import TavilyClient
 except ImportError:
@@ -598,6 +602,41 @@ def handle_text(message):
     placeholder = bot.reply_to(message, "Думаю...")
 
     def worker():
+        video_id = extract_youtube_video_id(text)
+        if video_id:
+            log(f"🎬 Найдена ссылка на YouTube video_id={video_id}")
+            try:
+                bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=placeholder.message_id,
+                    text="Забираю субтитры с YouTube и проверяю факты...",
+                )
+            except Exception as e:
+                log(f"⚠️ Не удалось обновить статус сообщения: {e}")
+
+            transcript, err = fetch_youtube_transcript(video_id)
+            if err or not transcript:
+                log(f"⚠️ Субтитры не получены ({video_id}): {err}")
+                reply_text = (
+                    f"{err or 'Не удалось получить субтитры.'}\n\n"
+                    "Пришли ключевые тезисы или фрагмент текста ролика — "
+                    "проверю факты по ним."
+                )
+                send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+                return
+
+            log(f"📜 Субтитры получены ({len(transcript)} симв.), отправляем в Gemini")
+            prompt_for_model = (
+                f"Запрос пользователя: {text}\n\n"
+                "Ниже расшифровка/субтитры видео с YouTube (возможны опечатки "
+                "распознавания речи в именах и названиях). Разбери ключевые "
+                "утверждения по правилам фактчекинга:\n\n"
+                f"{transcript}"
+            )
+            reply_text = ask_gemini(prompt_for_model)
+            send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+            return
+
         reply_text = ask_gemini(text)
         send_long_reply(message.chat.id, placeholder.message_id, reply_text)
 
