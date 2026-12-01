@@ -13,6 +13,7 @@ from google.genai.errors import APIError
 import pytz
 import requests
 import telebot
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from youtube_helper import extract_youtube_video_id, fetch_youtube_transcript
 
@@ -46,7 +47,7 @@ SYSTEM_INSTRUCTION = """
 ## Правила проверки фактов (фактчекинг)
 Когда пользователь просит проверить факты, тезисы, новость или фрагмент выступления/видео:
 1. Сначала раздели входной текст на:
-  - проверяемые факты (конкретные события, даты, цифры, законы, решения, опросы, цитаты),
+  - проверяемые факты (конкретные события, даты, цифры, законы, решения, цитаты),
   - оценочные суждения, заголовки-кликбейты и эмоции автора,
   - обобщения и гиперболы («все», «точно», «гарантированно», «мгновенно»).
 2. Для проверки спорных фактов, дат, цифр, решений и актуальных событий обязательно вызывай web_search (при разборе сложных тем или длинных материалов — с deep=True, соблюдая лимит вызовов инструментов). Не принимай эмоциональные формулировки и обобщения автора за буквальную истину. Если в тексте видны опечатки распознавания речи или искажённые названия/фамилии — опирайся на контекст, но не додумывай то, чего нет во фрагменте.
@@ -66,6 +67,10 @@ _CACHE: dict[str, tuple[float, str]] = {}
 _CACHE_TTL = 600  # 10 минут
 _MAX_PAGE_CHARS = 6000
 _MAX_TOOL_CALLS_PER_TURN = 4
+
+# Хранилище контекста последних ответов для кнопок быстрых действий
+_CONTEXT_STORE: dict[tuple[int, int], tuple[float, str]] = {}
+_CONTEXT_TTL = 3600  # 1 час
 
 
 def log(msg: str):
@@ -98,6 +103,52 @@ def check_access(message) -> bool:
     return message.from_user.id == USER_ID
 
 
+def update_status(chat_id: int, message_id: int, text: str):
+    """Безопасно обновляет временное статусное сообщение в чате."""
+    try:
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+    except Exception as e:
+        log(f"⚠️ Не удалось обновить статус сообщения: {e}")
+
+
+def build_action_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура быстрых действий под ответом ассистента."""
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton("🚩 Спорные места", callback_data="act:disputed"),
+        InlineKeyboardButton("✂️ Краткая выжимка", callback_data="act:summary"),
+    )
+    markup.add(
+        InlineKeyboardButton("🔎 Проверить подробнее", callback_data="act:deepcheck")
+    )
+    return markup
+
+
+def save_response_context(chat_id: int, message_id: int, source_text: str):
+    """Сохраняет контекст ответа для обработки нажатий на inline-кнопки."""
+    now = time.time()
+    expired = [
+        k for k, (ts, _) in _CONTEXT_STORE.items() if (now - ts) > _CONTEXT_TTL
+    ]
+    for k in expired:
+        _CONTEXT_STORE.pop(k, None)
+    if len(_CONTEXT_STORE) > 300:
+        oldest = next(iter(_CONTEXT_STORE))
+        _CONTEXT_STORE.pop(oldest, None)
+    _CONTEXT_STORE[(chat_id, message_id)] = (now, source_text[:12000])
+
+
+def get_response_context(chat_id: int, message_id: int) -> str | None:
+    item = _CONTEXT_STORE.get((chat_id, message_id))
+    if not item:
+        return None
+    ts, val = item
+    if (time.time() - ts) > _CONTEXT_TTL:
+        _CONTEXT_STORE.pop((chat_id, message_id), None)
+        return None
+    return val
+
+
 def split_text(text: str, limit: int = 4000) -> list[str]:
     """Режет длинный ответ на куски под лимит Telegram."""
     if len(text) <= limit:
@@ -117,23 +168,50 @@ def split_text(text: str, limit: int = 4000) -> list[str]:
     return [c for c in chunks if c]
 
 
-def send_long_reply(chat_id: int, placeholder_msg_id: int, text: str):
-    """Редактирует временное сообщение первым куском и досылает остаток."""
-    parts = split_text(text or "Пустой ответ от модели.")
+def send_long_reply(
+    chat_id: int,
+    placeholder_msg_id: int,
+    text: str,
+    with_buttons: bool = True,
+    context_source: str | None = None,
+):
+    """Редактирует временное сообщение первым куском, досылает остаток и вешает кнопки."""
+    clean_text = text or "Пустой ответ от модели."
+    parts = split_text(clean_text)
+    markup = build_action_keyboard() if with_buttons else None
+
     try:
         bot.edit_message_text(
-            chat_id=chat_id, message_id=placeholder_msg_id, text=parts[0]
+            chat_id=chat_id,
+            message_id=placeholder_msg_id,
+            text=parts[0],
+            reply_markup=markup if len(parts) == 1 else None,
         )
+        first_msg_id = placeholder_msg_id
         log("✉️ Ответ отправлен через edit_message_text")
     except Exception as e:
         log(
             f"⚠️ Не удалось отредактировать сообщение ({e}), отправляем новым"
             " сообщением"
         )
-        bot.send_message(chat_id, parts[0])
+        sent = bot.send_message(
+            chat_id,
+            parts[0],
+            reply_markup=markup if len(parts) == 1 else None,
+        )
+        first_msg_id = sent.message_id
 
-    for extra in parts[1:]:
-        bot.send_message(chat_id, extra)
+    for idx, extra in enumerate(parts[1:], start=2):
+        is_last = idx == len(parts)
+        bot.send_message(
+            chat_id,
+            extra,
+            reply_markup=markup if (with_buttons and is_last) else None,
+        )
+
+    if with_buttons:
+        ctx = context_source if context_source is not None else clean_text
+        save_response_context(chat_id, first_msg_id, ctx)
 
 
 def is_quota_error(err: Exception) -> bool:
@@ -519,9 +597,76 @@ def handle_start(message):
     bot.reply_to(
         message,
         "Бот запущен: умеет искать актуальную информацию, читать страницы для"
-        " ресерча и аналитики, разбирать фото и голосовые сообщения, а также"
-        " ставить напоминания по времени.",
+        " ресерча и аналитики, проверять факты (включая YouTube-видео), разбирать"
+        " фото и голосовые сообщения, а также ставить напоминания по времени.",
     )
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("act:"))
+def handle_action_callback(call):
+    if not call.message or not call.from_user:
+        return
+    if USER_ID != 0 and call.from_user.id != USER_ID:
+        bot.answer_callback_query(call.id, "Нет доступа")
+        return
+
+    action = (call.data or "").split(":", 1)[1]
+    chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+    context_text = get_response_context(chat_id, msg_id)
+
+    if not context_text:
+        bot.answer_callback_query(
+            call.id, "Контекст устарел, отправь запрос заново"
+        )
+        return
+
+    action_labels = {
+        "disputed": ("🚩 Ищу спорные места...", "Ищу спорные места и манипуляции"),
+        "summary": ("✂️ Делаю краткую выжимку...", "Делаю краткую выжимку"),
+        "deepcheck": (
+            "🔎 Проверяю подробнее через поиск...",
+            "Запускаю углублённую проверку",
+        ),
+    }
+    status_text, toast_text = action_labels.get(
+        action, ("⏳ Обрабатываю...", "Обрабатываю")
+    )
+    bot.answer_callback_query(call.id, toast_text)
+    status_msg = bot.send_message(chat_id, status_text)
+
+    def worker():
+        if action == "disputed":
+            prompt = (
+                "На основе следующего материала/разбора выдели только самые"
+                " спорные, манипулятивные или неподтверждённые утверждения,"
+                " объясни в чём проблема и что требует проверки:\n\n"
+                f"{context_text}"
+            )
+        elif action == "summary":
+            prompt = (
+                "Сделай максимально краткую, чёткую выжимку (до 5–7 пунктов) по"
+                " следующему материалу/разбору с ключевыми выводами:\n\n"
+                f"{context_text}"
+            )
+        else:
+            prompt = (
+                "Проведи более глубокую проверку фактов и ключевых утверждений из"
+                " следующего материала с обязательным использованием web_search"
+                " (deep=True при необходимости) и оформи по правилам фактчекинга:\n\n"
+                f"{context_text}"
+            )
+
+        reply_text = ask_gemini(prompt)
+        send_long_reply(
+            chat_id,
+            status_msg.message_id,
+            reply_text,
+            with_buttons=True,
+            context_source=context_text,
+        )
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 @bot.message_handler(content_types=["photo"])
@@ -539,7 +684,7 @@ def handle_photo(message):
         return
 
     log(f"🖼️ Входящее фото от user_id={user_id}, подпись: '{caption}'")
-    placeholder = bot.reply_to(message, "Смотрю фото...")
+    placeholder = bot.reply_to(message, "Скачиваю фото...")
 
     def worker():
         try:
@@ -552,6 +697,7 @@ def handle_photo(message):
                 ".webp"
             ):
                 mime = "image/webp"
+            update_status(message.chat.id, placeholder.message_id, "Анализирую фото...")
             reply_text = ask_gemini(prompt, image_bytes=img_bytes, image_mime=mime)
         except Exception as e:
             log(f"❌ Ошибка при обработке фото: {e}")
@@ -572,13 +718,18 @@ def handle_voice(message):
 
     duration = message.voice.duration or 0
     log(f"🎙️ Входящее голосовое от user_id={user_id}, длительность: {duration}с")
-    placeholder = bot.reply_to(message, "Слушаю голосовое...")
+    placeholder = bot.reply_to(message, "Скачиваю голосовое...")
 
     def worker():
         try:
             file_info = bot.get_file(message.voice.file_id)
             audio_bytes = bot.download_file(file_info.file_path)
             mime = message.voice.mime_type or "audio/ogg"
+            update_status(
+                message.chat.id,
+                placeholder.message_id,
+                "Слушаю и проверяю сказанное...",
+            )
             prompt = (
                 "Послушай голосовое сообщение. Если в нём есть вопрос, задача или"
                 " просьба поставить напоминание — выполни её и ответь по делу. Если"
@@ -610,14 +761,11 @@ def handle_text(message):
         video_id = extract_youtube_video_id(text)
         if video_id:
             log(f"🎬 Найдена ссылка на YouTube video_id={video_id}")
-            try:
-                bot.edit_message_text(
-                    chat_id=message.chat.id,
-                    message_id=placeholder.message_id,
-                    text="Забираю субтитры с YouTube и проверяю факты...",
-                )
-            except Exception as e:
-                log(f"⚠️ Не удалось обновить статус сообщения: {e}")
+            update_status(
+                message.chat.id,
+                placeholder.message_id,
+                "Забираю субтитры с YouTube...",
+            )
 
             transcript, err = fetch_youtube_transcript(video_id)
             if err or not transcript:
@@ -627,9 +775,19 @@ def handle_text(message):
                     "Пришли ключевые тезисы или фрагмент текста ролика — "
                     "проверю факты по ним."
                 )
-                send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+                send_long_reply(
+                    message.chat.id,
+                    placeholder.message_id,
+                    reply_text,
+                    with_buttons=False,
+                )
                 return
 
+            update_status(
+                message.chat.id,
+                placeholder.message_id,
+                "Проверяю факты через поиск и Gemini...",
+            )
             log(f"📜 Субтитры получены ({len(transcript)} симв.), отправляем в Gemini")
             prompt_for_model = (
                 f"Запрос пользователя: {text}\n\n"
@@ -640,11 +798,28 @@ def handle_text(message):
                 f"{transcript}"
             )
             reply_text = ask_gemini(prompt_for_model)
-            send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+            send_long_reply(
+                message.chat.id,
+                placeholder.message_id,
+                reply_text,
+                with_buttons=True,
+                context_source=f"{text}\n\n{transcript}",
+            )
             return
 
+        update_status(
+            message.chat.id,
+            placeholder.message_id,
+            "Проверяю и анализирую...",
+        )
         reply_text = ask_gemini(text)
-        send_long_reply(message.chat.id, placeholder.message_id, reply_text)
+        send_long_reply(
+            message.chat.id,
+            placeholder.message_id,
+            reply_text,
+            with_buttons=True,
+            context_source=f"Запрос: {text}\n\nОтвет:\n{reply_text}",
+        )
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -655,6 +830,8 @@ def run_flask():
 
 
 def run_polling():
+    # Небольшая задержка при старте снижает вероятность 409 при rolling-деплое
+    time.sleep(2)
     log("🔄 Сбрасываем вебхуки и запускаем пуллинг...")
     try:
         bot.remove_webhook()
