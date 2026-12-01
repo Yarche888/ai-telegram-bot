@@ -1,5 +1,9 @@
+import hashlib
+import json
 import os
 import re
+import time
+from pathlib import Path
 from typing import Optional
 
 import requests
@@ -17,6 +21,8 @@ YOUTUBE_URL_RE = re.compile(
 )
 
 SUPADATA_TRANSCRIPT_URL = "https://api.supadata.ai/v1/transcript"
+CACHE_DIR = Path(os.environ.get("YT_CACHE_DIR", "/tmp/yt_transcript_cache"))
+CACHE_TTL_SECONDS = int(os.environ.get("YT_CACHE_TTL", 86400))  # 24 часа
 
 
 def _get_supadata_api_key() -> str:
@@ -39,14 +45,55 @@ def _format_transcript_text(full_text: str, max_chars: int) -> Optional[str]:
     cleaned = full_text.strip()
     if not cleaned:
         return None
-    if len(cleaned) > max_chars:
-        half = max_chars // 2
-        cleaned = (
-            cleaned[:half]
-            + "\n\n[... средняя часть длинного видео пропущена для экономии токенов ...]\n\n"
-            + cleaned[-half:]
-        )
-    return cleaned
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    # Берём 40% начала, 20% середины и 40% финала, чтобы не терять суть длинных видео
+    head_len = int(max_chars * 0.4)
+    mid_len = int(max_chars * 0.2)
+    tail_len = max_chars - head_len - mid_len
+
+    mid_start = max(head_len, (len(cleaned) - mid_len) // 2)
+    mid_end = mid_start + mid_len
+
+    return (
+        cleaned[:head_len]
+        + "\n\n[... фрагмент пропущен для экономии токенов ...]\n\n"
+        + cleaned[mid_start:mid_end]
+        + "\n\n[... фрагмент пропущен для экономии токенов ...]\n\n"
+        + cleaned[-tail_len:]
+    )
+
+
+def _get_cache_path(video_id: str, languages: tuple[str, ...], max_chars: int) -> Path:
+    raw_key = f"{video_id}:{','.join(languages)}:{max_chars}"
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+    return CACHE_DIR / f"{video_id}_{digest}.json"
+
+
+def _read_cache(video_id: str, languages: tuple[str, ...], max_chars: int) -> Optional[str]:
+    try:
+        path = _get_cache_path(video_id, languages, max_chars)
+        if not path.exists():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - float(payload.get("ts", 0)) > CACHE_TTL_SECONDS:
+            path.unlink(missing_ok=True)
+            return None
+        text = payload.get("text")
+        return text if isinstance(text, str) and text.strip() else None
+    except Exception:
+        return None
+
+
+def _write_cache(video_id: str, languages: tuple[str, ...], max_chars: int, text: str) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = _get_cache_path(video_id, languages, max_chars)
+        payload = {"ts": time.time(), "video_id": video_id, "text": text}
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _fetch_via_supadata(
@@ -122,9 +169,17 @@ def fetch_youtube_transcript(
     languages: tuple[str, ...] = ("uk", "ru", "en"),
     max_chars: int = 18000,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Возвращает (текст_с_таймкодами, ошибка). Не падает на длинных видео."""
+    """Возвращает (текст_с_таймкодами, ошибка). Использует локальный кэш для экономии лимита API."""
+    cached = _read_cache(video_id, languages, max_chars)
+    if cached:
+        print(f"[youtube_helper] Кэш-хит для video_id={video_id}")
+        return cached, None
+
     if _get_supadata_api_key():
-        return _fetch_via_supadata(video_id, languages=languages, max_chars=max_chars)
+        text, err = _fetch_via_supadata(video_id, languages=languages, max_chars=max_chars)
+        if text and not err:
+            _write_cache(video_id, languages, max_chars, text)
+        return text, err
 
     try:
         ytt_api = YouTubeTranscriptApi()
@@ -140,6 +195,8 @@ def fetch_youtube_transcript(
         formatted = _format_transcript_text("\n".join(lines), max_chars)
         if not formatted:
             return None, "Субтитры пустые."
+
+        _write_cache(video_id, languages, max_chars, formatted)
         return formatted, None
 
     except (TranscriptsDisabled, NoTranscriptFound):
