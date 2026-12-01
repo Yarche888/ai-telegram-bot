@@ -179,6 +179,15 @@ def build_action_keyboard() -> InlineKeyboardMarkup:
     return markup
 
 
+def build_new_chat_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура подтверждения для запуска нового диалога."""
+    markup = InlineKeyboardMarkup()
+    markup.add(
+        InlineKeyboardButton("🔄 Новый диалог", callback_data="chat:new")
+    )
+    return markup
+
+
 def save_response_context(chat_id: int, message_id: int, source_text: str):
     """Сохраняет контекст ответа для обработки нажатий на inline-кнопки."""
     now = time.time()
@@ -656,8 +665,8 @@ def handle_start(message):
         "Бот запущен: умеет искать актуальную информацию, читать страницы для"
         " ресерча и аналитики, проверять факты (включая YouTube-видео), разбирать"
         " фото и голосовые сообщения, ставить напоминания и помнить контекст"
-        " диалога в течение 2 часов.\n\nКоманда /new — очистить контекст"
-        " текущего диалога.",
+        " диалога в течение 2 часов.\n\nКоманда /new — вызвать кнопку сброса"
+        " контекста и начала нового диалога.",
     )
 
 
@@ -665,12 +674,39 @@ def handle_start(message):
 def handle_new_chat(message):
     if not check_access(message):
         return
-    clear_chat_history(message.chat.id)
-    log(f"🧹 Очищен контекст диалога для chat_id={message.chat.id}")
     bot.reply_to(
         message,
-        "Контекст диалога очищен. Начинаем с чистого листа.",
+        "Нажми кнопку ниже, чтобы очистить контекст текущего диалога (2 ч)"
+        " и начать с чистого листа.",
+        reply_markup=build_new_chat_keyboard(),
     )
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "") == "chat:new")
+def handle_new_chat_callback(call):
+    if not call.message or not call.from_user:
+        return
+    if USER_ID != 0 and call.from_user.id != USER_ID:
+        bot.answer_callback_query(call.id, "Нет доступа")
+        return
+
+    clear_chat_history(call.message.chat.id)
+    log(f"🧹 Очищен контекст диалога по кнопке для chat_id={call.message.chat.id}")
+    bot.answer_callback_query(call.id, "Контекст диалога очищен")
+
+    try:
+        bot.edit_message_text(
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            text="🔄 Новый диалог начат — прошлый контекст очищен.",
+            reply_markup=None,
+        )
+    except Exception as e:
+        log(f"⚠️ Не удалось обновить сообщение после сброса диалога: {e}")
+        bot.send_message(
+            call.message.chat.id,
+            "🔄 Новый диалог начат — прошлый контекст очищен.",
+        )
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("act:"))
