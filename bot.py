@@ -72,6 +72,11 @@ _MAX_TOOL_CALLS_PER_TURN = 4
 _CONTEXT_STORE: dict[tuple[int, int], tuple[float, str]] = {}
 _CONTEXT_TTL = 3600  # 1 час
 
+# Лёгкая диалоговая память по chat_id: (timestamp, list[{"role": ..., "text": ...}])
+_CHAT_HISTORY: dict[int, tuple[float, list[dict[str, str]]]] = {}
+_CHAT_HISTORY_TTL = 7200  # 2 часа
+_MAX_HISTORY_MESSAGES = 6  # последние 3 пары (вопрос + ответ)
+
 
 def log(msg: str):
     """Печатает лог с меткой времени и немедленным сбросом буфера для Render."""
@@ -109,6 +114,56 @@ def update_status(chat_id: int, message_id: int, text: str):
         bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
     except Exception as e:
         log(f"⚠️ Не удалось обновить статус сообщения: {e}")
+
+
+def get_chat_history(chat_id: int) -> list[dict[str, str]]:
+    """Возвращает актуальную историю диалога для chat_id (с автосбросом через 2 часа)."""
+    item = _CHAT_HISTORY.get(chat_id)
+    if not item:
+        return []
+    ts, messages = item
+    if (time.time() - ts) > _CHAT_HISTORY_TTL:
+        _CHAT_HISTORY.pop(chat_id, None)
+        return []
+    return list(messages)
+
+
+def append_chat_history(chat_id: int, user_text: str, assistant_text: str) -> None:
+    """Добавляет пару сообщений в историю диалога и обновляет таймер жизни (2 часа)."""
+    clean_user = " ".join((user_text or "").split()).strip()[:1500]
+    clean_assistant = " ".join((assistant_text or "").split()).strip()[:2000]
+    if not clean_user and not clean_assistant:
+        return
+
+    current = get_chat_history(chat_id)
+    if clean_user:
+        current.append({"role": "user", "text": clean_user})
+    if clean_assistant:
+        current.append({"role": "assistant", "text": clean_assistant})
+
+    trimmed = current[-_MAX_HISTORY_MESSAGES:]
+    _CHAT_HISTORY[chat_id] = (time.time(), trimmed)
+
+
+def clear_chat_history(chat_id: int) -> None:
+    """Очищает историю диалога для указанного chat_id."""
+    _CHAT_HISTORY.pop(chat_id, None)
+
+
+def format_history_block(chat_id: int) -> str:
+    """Форматирует последние реплики диалога для подстановки в промпт."""
+    history = get_chat_history(chat_id)
+    if not history:
+        return ""
+    lines = []
+    for item in history:
+        role_label = "Пользователь" if item["role"] == "user" else "Ассистент"
+        lines.append(f"{role_label}: {item['text']}")
+    return (
+        "[Контекст недавнего диалога, актуально в течение 2 часов]\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
 
 
 def build_action_keyboard() -> InlineKeyboardMarkup:
@@ -464,11 +519,13 @@ def ask_gemini(
     image_mime: str = "image/jpeg",
     audio_bytes: bytes | None = None,
     audio_mime: str = "audio/ogg",
+    history_prefix: str = "",
 ) -> str:
     """Запрос к Gemini (текст, фото и/или голос) с инструментами web_search, read_url и schedule_reminder."""
     now_str = datetime.now(tz).strftime("%Y-%m-%d %H:%M (%A)")
     enriched_prompt = (
-        f"[Текущее локальное время ({TZ_NAME}): {now_str}]\n\n{prompt_text}"
+        f"[Текущее локальное время ({TZ_NAME}): {now_str}]\n\n"
+        f"{history_prefix}{prompt_text}"
     )
 
     contents: list | str
@@ -598,7 +655,21 @@ def handle_start(message):
         message,
         "Бот запущен: умеет искать актуальную информацию, читать страницы для"
         " ресерча и аналитики, проверять факты (включая YouTube-видео), разбирать"
-        " фото и голосовые сообщения, а также ставить напоминания по времени.",
+        " фото и голосовые сообщения, ставить напоминания и помнить контекст"
+        " диалога в течение 2 часов.\n\nКоманда /new — очистить контекст"
+        " текущего диалога.",
+    )
+
+
+@bot.message_handler(commands=["new"])
+def handle_new_chat(message):
+    if not check_access(message):
+        return
+    clear_chat_history(message.chat.id)
+    log(f"🧹 Очищен контекст диалога для chat_id={message.chat.id}")
+    bot.reply_to(
+        message,
+        "Контекст диалога очищен. Начинаем с чистого листа.",
     )
 
 
@@ -698,7 +769,14 @@ def handle_photo(message):
             ):
                 mime = "image/webp"
             update_status(message.chat.id, placeholder.message_id, "Анализирую фото...")
-            reply_text = ask_gemini(prompt, image_bytes=img_bytes, image_mime=mime)
+            history_prefix = format_history_block(message.chat.id)
+            reply_text = ask_gemini(
+                prompt,
+                image_bytes=img_bytes,
+                image_mime=mime,
+                history_prefix=history_prefix,
+            )
+            append_chat_history(message.chat.id, f"[Фото] {prompt}", reply_text)
         except Exception as e:
             log(f"❌ Ошибка при обработке фото: {e}")
             reply_text = f"Не удалось обработать фото: {e}"
@@ -735,7 +813,14 @@ def handle_voice(message):
                 " просьба поставить напоминание — выполни её и ответь по делу. Если"
                 " нужно, кратко зафиксируй суть сказанного."
             )
-            reply_text = ask_gemini(prompt, audio_bytes=audio_bytes, audio_mime=mime)
+            history_prefix = format_history_block(message.chat.id)
+            reply_text = ask_gemini(
+                prompt,
+                audio_bytes=audio_bytes,
+                audio_mime=mime,
+                history_prefix=history_prefix,
+            )
+            append_chat_history(message.chat.id, "[Голосовое сообщение]", reply_text)
         except Exception as e:
             log(f"❌ Ошибка при обработке голосового сообщения: {e}")
             reply_text = f"Не удалось обработать голосовое сообщение: {e}"
@@ -798,6 +883,11 @@ def handle_text(message):
                 f"{transcript}"
             )
             reply_text = ask_gemini(prompt_for_model)
+            append_chat_history(
+                message.chat.id,
+                f"Разбор видео {video_id}: {text}",
+                reply_text,
+            )
             send_long_reply(
                 message.chat.id,
                 placeholder.message_id,
@@ -812,7 +902,9 @@ def handle_text(message):
             placeholder.message_id,
             "Проверяю и анализирую...",
         )
-        reply_text = ask_gemini(text)
+        history_prefix = format_history_block(message.chat.id)
+        reply_text = ask_gemini(text, history_prefix=history_prefix)
+        append_chat_history(message.chat.id, text, reply_text)
         send_long_reply(
             message.chat.id,
             placeholder.message_id,
