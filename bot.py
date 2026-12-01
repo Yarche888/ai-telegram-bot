@@ -1,3 +1,4 @@
+import glob
 import os
 import re
 import threading
@@ -68,6 +69,16 @@ _CACHE_TTL = 600  # 10 минут
 _MAX_PAGE_CHARS = 6000
 _MAX_TOOL_CALLS_PER_TURN = 4
 
+# Локальный кэш субтитров YouTube
+_YT_CACHE_DIR = "/tmp/yt_transcript_cache"
+_YT_CACHE_MAX_FILES = 50
+
+# Защита от дублирующих апдейтов в памяти
+_SEEN_UPDATES: dict[str, float] = {}
+_SEEN_UPDATES_TTL = 300  # 5 минут
+_SEEN_UPDATES_MAX = 1000
+_DEDUP_LOCK = threading.Lock()
+
 # Хранилище контекста последних ответов для кнопок быстрых действий
 _CONTEXT_STORE: dict[tuple[int, int], tuple[float, str]] = {}
 _CONTEXT_TTL = 3600  # 1 час
@@ -98,6 +109,93 @@ app = Flask(__name__)
 @app.route("/health")
 def health():
     return "OK", 200
+
+
+def is_duplicate_event(event_key: str) -> bool:
+    """Возвращает True, если событие с таким ключом уже обрабатывалось недавно."""
+    now = time.time()
+    with _DEDUP_LOCK:
+        expired = [
+            k for k, ts in _SEEN_UPDATES.items() if (now - ts) > _SEEN_UPDATES_TTL
+        ]
+        for k in expired:
+            _SEEN_UPDATES.pop(k, None)
+
+        if event_key in _SEEN_UPDATES:
+            return True
+
+        while len(_SEEN_UPDATES) >= _SEEN_UPDATES_MAX:
+            oldest = next(iter(_SEEN_UPDATES))
+            _SEEN_UPDATES.pop(oldest, None)
+
+        _SEEN_UPDATES[event_key] = now
+        return False
+
+
+def check_message_dedup(message, kind: str) -> bool:
+    """Проверяет дубль по update_id (если доступен) или по паре chat_id:message_id."""
+    update_id = getattr(message, "update_id", None)
+    if update_id is not None:
+        key = f"upd:{update_id}"
+    else:
+        chat_id = getattr(getattr(message, "chat", None), "id", 0)
+        msg_id = getattr(message, "message_id", 0)
+        key = f"{kind}:{chat_id}:{msg_id}"
+
+    if is_duplicate_event(key):
+        log(f"⏭️ Пропущен дублирующий апдейт ({key})")
+        return False
+    return True
+
+
+def check_callback_dedup(call) -> bool:
+    """Проверяет дубль для callback_query."""
+    update_id = getattr(call, "update_id", None)
+    key = (
+        f"upd:{update_id}"
+        if update_id is not None
+        else f"cb:{getattr(call, 'id', '')}"
+    )
+    if key and is_duplicate_event(key):
+        log(f"⏭️ Пропущен дублирующий callback ({key})")
+        return False
+    return True
+
+
+def cleanup_yt_cache(
+    cache_dir: str = _YT_CACHE_DIR, max_files: int = _YT_CACHE_MAX_FILES
+) -> int:
+    """Удаляет самые старые файлы из кэша субтитров YouTube, если превышен лимит."""
+    if not os.path.isdir(cache_dir):
+        return 0
+
+    entries: list[tuple[float, str]] = []
+    for path in glob.glob(os.path.join(cache_dir, "*")):
+        if os.path.isfile(path):
+            try:
+                entries.append((os.path.getmtime(path), path))
+            except OSError:
+                pass
+
+    overflow = len(entries) - max_files
+    if overflow <= 0:
+        return 0
+
+    entries.sort(key=lambda item: item[0])
+    removed = 0
+    for _, file_path in entries[:overflow]:
+        try:
+            os.remove(file_path)
+            removed += 1
+        except OSError as e:
+            log(f"⚠️ Не удалось удалить старый файл кэша {file_path}: {e}")
+
+    if removed:
+        log(
+            f"🧹 Очистка кэша YouTube: удалено {removed} старых файлов"
+            f" (лимит {max_files})"
+        )
+    return removed
 
 
 def check_access(message) -> bool:
@@ -658,7 +756,7 @@ def ask_gemini(
 # === КОМАНДЫ И ОБРАБОТЧИКИ ===
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
-    if not check_access(message):
+    if not check_message_dedup(message, "cmd_start") or not check_access(message):
         return
     bot.reply_to(
         message,
@@ -672,7 +770,7 @@ def handle_start(message):
 
 @bot.message_handler(commands=["new"])
 def handle_new_chat(message):
-    if not check_access(message):
+    if not check_message_dedup(message, "cmd_new") or not check_access(message):
         return
     bot.reply_to(
         message,
@@ -684,7 +782,7 @@ def handle_new_chat(message):
 
 @bot.callback_query_handler(func=lambda call: (call.data or "") == "chat:new")
 def handle_new_chat_callback(call):
-    if not call.message or not call.from_user:
+    if not check_callback_dedup(call) or not call.message or not call.from_user:
         return
     if USER_ID != 0 and call.from_user.id != USER_ID:
         bot.answer_callback_query(call.id, "Нет доступа")
@@ -711,7 +809,7 @@ def handle_new_chat_callback(call):
 
 @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("act:"))
 def handle_action_callback(call):
-    if not call.message or not call.from_user:
+    if not check_callback_dedup(call) or not call.message or not call.from_user:
         return
     if USER_ID != 0 and call.from_user.id != USER_ID:
         bot.answer_callback_query(call.id, "Нет доступа")
@@ -778,7 +876,7 @@ def handle_action_callback(call):
 
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
-    if not check_access(message):
+    if not check_message_dedup(message, "photo") or not check_access(message):
         return
 
     user_id = message.from_user.id if message.from_user else 0
@@ -823,7 +921,7 @@ def handle_photo(message):
 
 @bot.message_handler(content_types=["voice"])
 def handle_voice(message):
-    if not check_access(message):
+    if not check_message_dedup(message, "voice") or not check_access(message):
         return
 
     user_id = message.from_user.id if message.from_user else 0
@@ -867,7 +965,7 @@ def handle_voice(message):
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def handle_text(message):
-    if not check_access(message):
+    if not check_message_dedup(message, "text") or not check_access(message):
         return
 
     user_id = message.from_user.id if message.from_user else 0
@@ -881,6 +979,7 @@ def handle_text(message):
     def worker():
         video_id = extract_youtube_video_id(text)
         if video_id:
+            cleanup_yt_cache()
             log(f"🎬 Найдена ссылка на YouTube video_id={video_id}")
             update_status(
                 message.chat.id,
@@ -889,6 +988,7 @@ def handle_text(message):
             )
 
             transcript, err = fetch_youtube_transcript(video_id)
+            cleanup_yt_cache()
             if err or not transcript:
                 log(f"⚠️ Субтитры не получены ({video_id}): {err}")
                 reply_text = (
@@ -977,5 +1077,6 @@ def run_polling():
 
 
 if __name__ == "__main__":
+    cleanup_yt_cache()
     threading.Thread(target=run_flask, daemon=True).start()
     run_polling()
