@@ -1,4 +1,5 @@
 import glob
+import json
 import os
 import re
 import threading
@@ -31,6 +32,7 @@ TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 TZ_NAME = os.environ.get("TZ", "Europe/Kyiv")
+DIGESTS_FILE = os.environ.get("DIGESTS_FILE", "/tmp/daily_digests.json")
 
 PRIMARY_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODEL_NAME = os.environ.get(
@@ -43,7 +45,7 @@ if not BOT_TOKEN or not GEMINI_KEY:
     )
 
 SYSTEM_INSTRUCTION = """
-Ты полезный ИИ-ассистент и аналитик в Telegram. Отвечай по делу, понятно, живо и структурированно, без канцелярита и протокольного тона. Для актуальной информации, ресерча тем, обзоров и аналитики вызывай web_search (параметр deep=True используй только при сложном анализе или сравнении). Для углублённого чтения конкретной страницы вызывай read_url — выбирай только 1–2 самые релевантные ссылки, не читай всё подряд. Не делай лишних повторных вызовов инструментов, если данных уже достаточно для ответа. Если пользователь запрашивает конкретное количество вариантов, товаров или пунктов, а после первого поиска подходящих вариантов с точными ссылками меньше запрошенного, выполни ещё один точечный web_search с более широкой формулировкой (соблюдая лимит вызовов инструментов). Если и после этого вариантов меньше, честно напиши, сколько реально удалось найти, не дописывая лишнее и не подставляя непроверенные ссылки. Никогда не выдумывай факты, характеристики или цены: опирайся только на полученные данные и честно указывай ограничения или неподтверждённые детали. Никогда не придумывай, не дописывай и не изменяй ссылки вручную — используй только точные URL, которые вернул web_search или read_url. Если точных ссылок на конкретные объявления или товары не найдено, честно напиши об этом вместо подстановки самодельных URL. Для аналитики и разборов структурируй ответ: краткий вывод, ключевые факты/сравнение, риски или ограничения. Для товарных или ценовых запросов (например, подбор техники или объявлений) давай ориентиры и найденные варианты, но прямо предупреждай, что актуальную цену и наличие нужно проверять на странице магазина/площадки. При анализе фотографий или скриншотов сразу переходи к сути: сравнивай варианты, выделяй ключевые характеристики, цены и нюансы, не описывай панель задач, системные часы, обои или элементы интерфейса вокруг контента, если пользователь сам об этом не спросил, и не додумывай скрытые детали. При обработке голосовых сообщений внимательно пойми сказанное, при необходимости выполни просьбу (включая поиск или постановку напоминания) и ответь по существу; если речь неразборчива или смысл неоднозначен, честно скажи об этом. Когда пользователь просит напомнить о чём-то в определённое время или дату, вызывай schedule_reminder, передавая точное локальное время в формате 'YYYY-MM-DD HH:MM' с учётом текущего времени.
+Ты полезный ИИ-ассистент и аналитик в Telegram. Отвечай по делу, понятно, живо и структурированно, без канцелярита и протокольного тона. Для актуальной информации, ресерча тем, обзоров и аналитики вызывай web_search (параметр deep=True используй только при сложном анализе или сравнении). Для углублённого чтения конкретной страницы вызывай read_url — выбирай только 1–2 самые релевантные ссылки, не читай всё подряд. Не делай лишних повторных вызовов инструментов, если данных уже достаточно для ответа. Если пользователь запрашивает конкретное количество вариантов, товаров или пунктов, а после первого поиска подходящих вариантов с точными ссылками меньше запрошенного, выполни ещё один точечный web_search с более широкой формулировкой (соблюдая лимит вызовов инструментов). Если и после этого вариантов меньше, честно напиши, сколько реально удалось найти, не дописывая лишнее и не подставляя непроверенные ссылки. Никогда не выдумывай факты, характеристики или цены: опирайся только на полученные данные и честно указывай ограничения или неподтверждённые детали. Никогда не придумывай, не дописывай и не изменяй ссылки вручную — используй только точные URL, которые вернул web_search или read_url. Если точных ссылок на конкретные объявления или товары не найдено, честно напиши об этом вместо подстановки самодельных URL. Для аналитики и разборов структурируй ответ: краткий вывод, ключевые факты/сравнение, риски или ограничения. Для товарных или ценовых запросов (например, подбор техники или объявлений) давай ориентиры и найденные варианты, но прямо предупреждай, что актуальную цену и наличие нужно проверять на странице магазина/площадки. При анализе фотографий или скриншотов сразу переходи к сути: сравнивай варианты, выделяй ключевые характеристики, цены и нюансы, не описывай панель задач, системные часы, обои или элементы интерфейса вокруг контента, если пользователь сам об этом не спросил, и не додумывай скрытые детали. При обработке голосовых сообщений внимательно пойми сказанное, при необходимости выполни просьбу (включая поиск или постановку напоминания) и ответь по существу; если речь неразборчива или смысл неоднозначен, честно скажи об этом. Когда пользователь просит напомнить о чём-то в определённое время или дату, вызывай schedule_reminder, передавая точное локальное время в формате 'YYYY-MM-DD HH:MM' с учётом текущего времени. Ты можешь отправлять пользователю сообщения по расписанию без предварительного сообщения с его стороны. Когда пользователь просит регулярно (каждый день, по утрам, раз в сутки) присылать сводки, новости или данные в определённое время, либо просит показать или удалить такие рассылки, вызывай manage_daily_digest (action='add' | 'list' | 'remove', topic='...', time_local='HH:MM', digest_id='...').
 
 ## Правила проверки фактов (фактчекинг)
 Когда пользователь просит проверить факты, тезисы, новость или фрагмент выступления/видео:
@@ -87,6 +89,10 @@ _CONTEXT_TTL = 3600  # 1 час
 _CHAT_HISTORY: dict[int, tuple[float, list[dict[str, str]]]] = {}
 _CHAT_HISTORY_TTL = 7200  # 2 часа
 _MAX_HISTORY_MESSAGES = 6  # последние 3 пары (вопрос + ответ)
+
+# Хранилище регулярных ежедневных рассылок
+_DIGESTS_LOCK = threading.Lock()
+_DAILY_DIGESTS: dict[str, dict] = {}
 
 
 def log(msg: str):
@@ -618,6 +624,177 @@ def schedule_reminder(reminder_text: str, run_at_local: str) -> str:
     return f"Напоминание успешно запланировано на {formatted}: «{reminder_text.strip()}»."
 
 
+def _load_digests_from_disk() -> dict[str, dict]:
+    if not os.path.isfile(DIGESTS_FILE):
+        return {}
+    try:
+        with open(DIGESTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        log(f"⚠️ Не удалось прочитать {DIGESTS_FILE}: {e}")
+        return {}
+
+
+def _save_digests_to_disk(data: dict[str, dict]) -> None:
+    try:
+        os.makedirs(os.path.dirname(DIGESTS_FILE) or ".", exist_ok=True)
+        with open(DIGESTS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"⚠️ Не удалось сохранить {DIGESTS_FILE}: {e}")
+
+
+def deliver_daily_digest(target_chat_id: int, topic: str, time_hm: str):
+    """Собирает свежую сводку по теме и отправляет в Telegram по расписанию."""
+    log(
+        f"📰 Запуск ежедневной рассылки [{time_hm}] для"
+        f" chat_id={target_chat_id}: '{topic}'"
+    )
+    try:
+        digest_prompt = (
+            f"Подготовь краткую, актуальную ежедневную сводку по теме: «{topic}»."
+            " Обязательно используй web_search для свежих данных и цифр."
+            " Формат: главные цифры/события, короткий вывод, без лишней воды."
+        )
+        text = ask_gemini(digest_prompt, retries=2, delay=2)
+        for chunk in split_text(
+            f"📰 Ежедневная сводка ({time_hm}) — {topic}\n\n{text}"
+        ):
+            bot.send_message(target_chat_id, chunk)
+    except Exception as e:
+        log(f"❌ Ошибка при отправке ежедневной рассылки '{topic}': {e}")
+        try:
+            bot.send_message(
+                target_chat_id,
+                f"⚠️ Не удалось собрать рассылку по теме «{topic}»: {e}",
+            )
+        except Exception:
+            pass
+
+
+def _register_cron_job(job_id: str, chat_id: int, topic: str, time_hm: str):
+    hour_str, minute_str = time_hm.split(":")
+    scheduler.add_job(
+        deliver_daily_digest,
+        trigger="cron",
+        id=job_id,
+        replace_existing=True,
+        hour=int(hour_str),
+        minute=int(minute_str),
+        args=[chat_id, topic, time_hm],
+    )
+
+
+def restore_daily_digests():
+    """Восстанавливает сохранённые ежедневные рассылки при старте бота."""
+    with _DIGESTS_LOCK:
+        saved = _load_digests_from_disk()
+        _DAILY_DIGESTS.clear()
+        restored = 0
+        for job_id, item in saved.items():
+            try:
+                chat_id = int(item["chat_id"])
+                topic = str(item["topic"]).strip()
+                time_hm = str(item["time_hm"]).strip()
+                if not topic or not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", time_hm):
+                    continue
+                _register_cron_job(job_id, chat_id, topic, time_hm)
+                _DAILY_DIGESTS[job_id] = {
+                    "chat_id": chat_id,
+                    "topic": topic,
+                    "time_hm": time_hm,
+                }
+                restored += 1
+            except Exception as e:
+                log(f"⚠️ Пропущена некорректная рассылка {job_id}: {e}")
+        _save_digests_to_disk(_DAILY_DIGESTS)
+        if restored:
+            log(f"🔁 Восстановлено ежедневных рассылок: {restored}")
+
+
+def manage_daily_digest(
+    action: str,
+    topic: str = "",
+    time_local: str = "",
+    digest_id: str = "",
+) -> str:
+    """Управляет регулярными ежедневными рассылками ('add', 'list', 'remove'). Время в формате 'HH:MM'."""
+    log(
+        f"🗓️ Вызов manage_daily_digest(action='{action}', topic='{topic}',"
+        f" time_local='{time_local}', digest_id='{digest_id}')"
+    )
+    target_chat_id = USER_ID if USER_ID != 0 else 0
+    if target_chat_id == 0:
+        return (
+            "Не задан USER_ID в переменных окружения, некуда отправлять рассылки."
+        )
+
+    act = (action or "").strip().lower()
+
+    with _DIGESTS_LOCK:
+        if act == "list":
+            items = [
+                f"- ID `{jid}`: каждый день в **{info['time_hm']}**"
+                f" ({TZ_NAME}) — {info['topic']}"
+                for jid, info in _DAILY_DIGESTS.items()
+                if int(info["chat_id"]) == target_chat_id
+            ]
+            if not items:
+                return "Активных ежедневных рассылок пока нет."
+            return "Активные ежедневные рассылки:\n" + "\n".join(items)
+
+        if act == "remove":
+            clean_id = (digest_id or "").strip()
+            if not clean_id:
+                return "Укажи ID рассылки для удаления."
+            if clean_id not in _DAILY_DIGESTS:
+                return f"Рассылка с ID `{clean_id}` не найдена."
+            try:
+                scheduler.remove_job(clean_id)
+            except Exception:
+                pass
+            removed_info = _DAILY_DIGESTS.pop(clean_id)
+            _save_digests_to_disk(_DAILY_DIGESTS)
+            return (
+                f"Удалена ежедневная рассылка в {removed_info['time_hm']}"
+                f" по теме «{removed_info['topic']}»."
+            )
+
+        if act == "add":
+            clean_topic = " ".join((topic or "").split()).strip()
+            clean_time = (time_local or "").strip()
+            if not clean_topic:
+                return "Укажи тему ежедневной рассылки."
+            if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", clean_time):
+                return (
+                    "Время должно быть в формате 24-часового времени 'HH:MM'"
+                    " (например, '07:00' или '19:30')."
+                )
+
+            job_id = (
+                f"digest_{target_chat_id}_{clean_time.replace(':', '')}_"
+                f"{abs(hash(clean_topic)) % 100000}"
+            )
+            _register_cron_job(job_id, target_chat_id, clean_topic, clean_time)
+            _DAILY_DIGESTS[job_id] = {
+                "chat_id": target_chat_id,
+                "topic": clean_topic,
+                "time_hm": clean_time,
+            }
+            _save_digests_to_disk(_DAILY_DIGESTS)
+            log(
+                f"✅ Добавлена ежедневная рассылка {job_id} на {clean_time}:"
+                f" '{clean_topic}'"
+            )
+            return (
+                f"Ежедневная рассылка настроена на **{clean_time}** ({TZ_NAME})"
+                f" по теме «{clean_topic}» (ID: `{job_id}`)."
+            )
+
+    return "Неизвестное действие. Используй 'add', 'list' или 'remove'."
+
+
 def ask_gemini(
     prompt_text: str,
     retries: int = 2,
@@ -628,7 +805,7 @@ def ask_gemini(
     audio_mime: str = "audio/ogg",
     history_prefix: str = "",
 ) -> str:
-    """Запрос к Gemini (текст, фото и/или голос) с инструментами web_search, read_url и schedule_reminder."""
+    """Запрос к Gemini (текст, фото и/или голос) с инструментами web_search, read_url, schedule_reminder и manage_daily_digest."""
     now_str = datetime.now(tz).strftime("%Y-%m-%d %H:%M (%A)")
     enriched_prompt = (
         f"[Текущее локальное время ({TZ_NAME}): {now_str}]\n\n"
@@ -680,9 +857,31 @@ def ask_gemini(
             return "Достигнут лимит вызовов инструментов на один ответ."
         return schedule_reminder(reminder_text, run_at_local)
 
+    def guarded_manage_daily_digest(
+        action: str,
+        topic: str = "",
+        time_local: str = "",
+        digest_id: str = "",
+    ) -> str:
+        nonlocal tool_calls_count
+        tool_calls_count += 1
+        if tool_calls_count > _MAX_TOOL_CALLS_PER_TURN:
+            return "Достигнут лимит вызовов инструментов на один ответ."
+        return manage_daily_digest(
+            action=action,
+            topic=topic,
+            time_local=time_local,
+            digest_id=digest_id,
+        )
+
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
-        tools=[guarded_web_search, guarded_read_url, guarded_schedule_reminder],
+        tools=[
+            guarded_web_search,
+            guarded_read_url,
+            guarded_schedule_reminder,
+            guarded_manage_daily_digest,
+        ],
     )
 
     models_to_try = [PRIMARY_MODEL_NAME]
@@ -762,9 +961,9 @@ def handle_start(message):
         message,
         "Бот запущен: умеет искать актуальную информацию, читать страницы для"
         " ресерча и аналитики, проверять факты (включая YouTube-видео), разбирать"
-        " фото и голосовые сообщения, ставить напоминания и помнить контекст"
-        " диалога в течение 2 часов.\n\nКоманда /new — вызвать кнопку сброса"
-        " контекста и начала нового диалога.",
+        " фото и голосовые сообщения, ставить напоминания и ежедневные сводки,"
+        " а также помнить контекст диалога в течение 2 часов.\n\nКоманда /new —"
+        " вызвать кнопку сброса контекста и начала нового диалога.",
     )
 
 
@@ -944,8 +1143,8 @@ def handle_voice(message):
             )
             prompt = (
                 "Послушай голосовое сообщение. Если в нём есть вопрос, задача или"
-                " просьба поставить напоминание — выполни её и ответь по делу. Если"
-                " нужно, кратко зафиксируй суть сказанного."
+                " просьба поставить напоминание или регулярную рассылку — выполни"
+                " её и ответь по делу. Если нужно, кратко зафиксируй суть сказанного."
             )
             history_prefix = format_history_block(message.chat.id)
             reply_text = ask_gemini(
@@ -1078,5 +1277,6 @@ def run_polling():
 
 if __name__ == "__main__":
     cleanup_yt_cache()
+    restore_daily_digests()
     threading.Thread(target=run_flask, daemon=True).start()
     run_polling()
