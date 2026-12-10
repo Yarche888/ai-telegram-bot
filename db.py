@@ -8,7 +8,9 @@ from sqlalchemy import create_engine, text
 
 RAW_DB_URL = os.environ.get("DATABASE_URL", "").strip()
 if RAW_DB_URL.startswith("postgres://"):
-    DATABASE_URL = RAW_DB_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = RAW_DB_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif RAW_DB_URL.startswith("postgresql://"):
+    DATABASE_URL = RAW_DB_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
 else:
     DATABASE_URL = RAW_DB_URL
 
