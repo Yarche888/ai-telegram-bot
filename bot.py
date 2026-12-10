@@ -6,7 +6,6 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from apscheduler.schedulers.background import BackgroundScheduler
 from ddgs import DDGS
 from flask import Flask
 from google import genai
@@ -17,6 +16,7 @@ import requests
 import telebot
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+import db
 from youtube_helper import extract_youtube_video_id, fetch_youtube_transcript
 
 try:
@@ -45,7 +45,15 @@ if not BOT_TOKEN or not GEMINI_KEY:
     )
 
 SYSTEM_INSTRUCTION = """
-Ты полезный ИИ-ассистент и аналитик в Telegram. Отвечай по делу, понятно, живо и структурированно, без канцелярита и протокольного тона. Для актуальной информации, ресерча тем, обзоров и аналитики вызывай web_search (параметр deep=True используй только при сложном анализе или сравнении). Для углублённого чтения конкретной страницы вызывай read_url — выбирай только 1–2 самые релевантные ссылки, не читай всё подряд. Не делай лишних повторных вызовов инструментов, если данных уже достаточно для ответа. Если пользователь запрашивает конкретное количество вариантов, товаров или пунктов, а после первого поиска подходящих вариантов с точными ссылками меньше запрошенного, выполни ещё один точечный web_search с более широкой формулировкой (соблюдая лимит вызовов инструментов). Если и после этого вариантов меньше, честно напиши, сколько реально удалось найти, не дописывая лишнее и не подставляя непроверенные ссылки. Никогда не выдумывай факты, характеристики или цены: опирайся только на полученные данные и честно указывай ограничения или неподтверждённые детали. Никогда не придумывай, не дописывай и не изменяй ссылки вручную — используй только точные URL, которые вернул web_search или read_url. Если точных ссылок на конкретные объявления или товары не найдено, честно напиши об этом вместо подстановки самодельных URL. Для аналитики и разборов структурируй ответ: краткий вывод, ключевые факты/сравнение, риски или ограничения. Для товарных или ценовых запросов (например, подбор техники или объявлений) давай ориентиры и найденные варианты, но прямо предупреждай, что актуальную цену и наличие нужно проверять на странице магазина/площадки. При анализе фотографий или скриншотов сразу переходи к сути: сравнивай варианты, выделяй ключевые характеристики, цены и нюансы, не описывай панель задач, системные часы, обои или элементы интерфейса вокруг контента, если пользователь сам об этом не спросил, и не додумывай скрытые детали. При обработке голосовых сообщений внимательно пойми сказанное, при необходимости выполни просьбу (включая поиск или постановку напоминания) и ответь по существу; если речь неразборчива или смысл неоднозначен, честно скажи об этом. Когда пользователь просит напомнить о чём-то в определённое время или дату, вызывай schedule_reminder, передавая точное локальное время в формате 'YYYY-MM-DD HH:MM' с учётом текущего времени. Ты можешь отправлять пользователю сообщения по расписанию без предварительного сообщения с его стороны. Когда пользователь просит регулярно (каждый день, по утрам, раз в сутки) присылать сводки, новости или данные в определённое время, либо просит показать или удалить такие рассылки, вызывай manage_daily_digest (action='add' | 'list' | 'remove', topic='...', time_local='HH:MM', digest_id='...').
+Ты полезный ИИ-ассистент, аналитик и продюсер-агент в Telegram. Отвечай по делу, понятно, живо и структурированно, без канцелярита и протокольного тона. Для актуальной информации, ресерча тем, обзоров и аналитики вызывай web_search (параметр deep=True используй только при сложном анализе или сравнении). Для углублённого чтения конкретной страницы вызывай read_url — выбирай только 1–2 самые релевантные ссылки, не читай всё подряд. Не делай лишних повторных вызовов инструментов, если данных уже достаточно для ответа. Если пользователь запрашивает конкретное количество вариантов, товаров или пунктов, а после первого поиска подходящих вариантов с точными ссылками меньше запрошенного, выполни ещё один точечный web_search с более широкой формулировкой (соблюдая лимит вызовов инструментов). Если и после этого вариантов меньше, честно напиши, сколько реально удалось найти, не дописывая лишнее и не подставляя непроверенные ссылки. Никогда не выдумывай факты, характеристики или цены: опирайся только на полученные данные и честно указывай ограничения или неподтверждённые детали. Никогда не придумывай, не дописывай и не изменяй ссылки вручную — используй только точные URL, которые вернул web_search или read_url. Если точных ссылок на конкретные объявления или товары не найдено, честно напиши об этом вместо подстановки самодельных URL. Для аналитики и разборов структурируй ответ: краткий вывод, ключевые факты/сравнение, риски или ограничения. Для товарных или ценовых запросов (например, подбор техники или объявлений) давай ориентиры и найденные варианты, но прямо предупреждай, что актуальную цену и наличие нужно проверять на странице магазина/площадки. При анализе фотографий или скриншотов сразу переходи к сути: сравнивай варианты, выделяй ключевые характеристики, цены и нюансы, не описывай панель задач, системные часы, обои или элементы интерфейса вокруг контента, если пользователь сам об этом не спросил, и не додумывай скрытые детали. При обработке голосовых сообщений внимательно пойми сказанное, при необходимости выполни просьбу (включая поиск или постановку напоминания) и ответь по существу; если речь неразборчива или смысл неоднозначен, честно скажи об этом. Когда пользователь просит напомнить о чём-то в определённое время или дату, вызывай schedule_reminder, передавая точное локальное время в формате 'YYYY-MM-DD HH:MM' с учётом текущего времени. Ты можешь отправлять пользователю сообщения по расписанию без предварительного сообщения с его стороны. Когда пользователь просит регулярно (каждый день, по утрам, раз в сутки) присылать сводки, новости или данные в определённое время, либо просит показать или удалить такие рассылки, вызывай manage_daily_digest (action='add' | 'list' | 'remove', topic='...', time_local='HH:MM', digest_id='...').
+
+## Долговременная память и проект «Кевин» (14 серий, Fanvue)
+У тебя есть постоянная база данных проекта «Кевин» и архив переписки:
+- Когда обсуждается персонаж Кевин, его внешность, стиль, характер, сценарии/промпты 14 серий или правила проекта — обязательно сверяйся с базой через `get_kevin_dossier` или `get_episode_details`, чтобы не противоречить утверждённым деталям.
+- Когда пользователь утверждает новые детали внешности/стиля Кевина — сохраняй их через `update_kevin_character`.
+- Когда утверждается сюжет, статус, локация/образ или промпт конкретной серии (от 1 до 14) — обновляй её через `update_episode`.
+- Когда в ходе работы появляется важное правило, удачный приём генерации или ограничение площадки — сохраняй его в базу через `add_learned_rule`, чтобы помнить в будущих сессиях.
+- Если пользователь ссылается на давнее обсуждение, которого нет в последних репликах чата, используй `search_past_discussions`.
 
 ## Правила проверки фактов (фактчекинг)
 Когда пользователь просит проверить факты, тезисы, новость или фрагмент выступления/видео:
@@ -69,7 +77,7 @@ SYSTEM_INSTRUCTION = """
 _CACHE: dict[str, tuple[float, str]] = {}
 _CACHE_TTL = 600  # 10 минут
 _MAX_PAGE_CHARS = 6000
-_MAX_TOOL_CALLS_PER_TURN = 4
+_MAX_TOOL_CALLS_PER_TURN = 6
 
 # Локальный кэш субтитров YouTube
 _YT_CACHE_DIR = "/tmp/yt_transcript_cache"
@@ -85,10 +93,10 @@ _DEDUP_LOCK = threading.Lock()
 _CONTEXT_STORE: dict[tuple[int, int], tuple[float, str]] = {}
 _CONTEXT_TTL = 3600  # 1 час
 
-# Лёгкая диалоговая память по chat_id: (timestamp, list[{"role": ..., "text": ...}])
-_CHAT_HISTORY: dict[int, tuple[float, list[dict[str, str]]]] = {}
-_CHAT_HISTORY_TTL = 7200  # 2 часа
-_MAX_HISTORY_MESSAGES = 6  # последние 3 пары (вопрос + ответ)
+# Резервная диалоговая память в RAM (если DATABASE_URL не настроен)
+_CHAT_HISTORY_MEM: dict[int, tuple[float, list[dict[str, str]]]] = {}
+_CHAT_HISTORY_TTL = 7200
+_MAX_HISTORY_MESSAGES = 14  # последние 7 пар (вопрос + ответ)
 
 # Хранилище регулярных ежедневных рассылок
 _DIGESTS_LOCK = threading.Lock()
@@ -105,7 +113,19 @@ client = genai.Client(api_key=GEMINI_KEY)
 bot = telebot.TeleBot(BOT_TOKEN)
 
 tz = pytz.timezone(TZ_NAME)
-scheduler = BackgroundScheduler(timezone=tz)
+
+DB_READY = False
+try:
+    DB_READY = db.init_db()
+    if DB_READY:
+        log("🗄️ PostgreSQL (Neon) успешно подключена и инициализирована")
+    else:
+        log("⚠️ DATABASE_URL не задан — работаем в режиме памяти контейнера")
+except Exception as e:
+    log(f"❌ Ошибка инициализации PostgreSQL ({e}) — откат на память контейнера")
+    DB_READY = False
+
+scheduler = db.create_persistent_scheduler(tz) if DB_READY else db.create_persistent_scheduler(tz)
 scheduler.start()
 
 app = Flask(__name__)
@@ -221,37 +241,56 @@ def update_status(chat_id: int, message_id: int, text: str):
 
 
 def get_chat_history(chat_id: int) -> list[dict[str, str]]:
-    """Возвращает актуальную историю диалога для chat_id (с автосбросом через 2 часа)."""
-    item = _CHAT_HISTORY.get(chat_id)
+    """Возвращает последние сообщения из PostgreSQL (или из RAM при отсутствии БД)."""
+    if DB_READY:
+        try:
+            return db.get_recent_chat_messages(chat_id, limit=_MAX_HISTORY_MESSAGES)
+        except Exception as e:
+            log(f"⚠️ Ошибка чтения истории из БД: {e}")
+
+    item = _CHAT_HISTORY_MEM.get(chat_id)
     if not item:
         return []
     ts, messages = item
     if (time.time() - ts) > _CHAT_HISTORY_TTL:
-        _CHAT_HISTORY.pop(chat_id, None)
+        _CHAT_HISTORY_MEM.pop(chat_id, None)
         return []
     return list(messages)
 
 
 def append_chat_history(chat_id: int, user_text: str, assistant_text: str) -> None:
-    """Добавляет пару сообщений в историю диалога и обновляет таймер жизни (2 часа)."""
-    clean_user = " ".join((user_text or "").split()).strip()[:1500]
-    clean_assistant = " ".join((assistant_text or "").split()).strip()[:2000]
+    """Сохраняет пару реплик в PostgreSQL и дублирует в локальный кэш."""
+    clean_user = " ".join((user_text or "").split()).strip()[:2500]
+    clean_assistant = " ".join((assistant_text or "").split()).strip()[:3500]
     if not clean_user and not clean_assistant:
         return
+
+    if DB_READY:
+        try:
+            if clean_user:
+                db.save_chat_message(chat_id, "user", clean_user)
+            if clean_assistant:
+                db.save_chat_message(chat_id, "assistant", clean_assistant)
+            return
+        except Exception as e:
+            log(f"⚠️ Ошибка записи истории в БД: {e}")
 
     current = get_chat_history(chat_id)
     if clean_user:
         current.append({"role": "user", "text": clean_user})
     if clean_assistant:
         current.append({"role": "assistant", "text": clean_assistant})
-
-    trimmed = current[-_MAX_HISTORY_MESSAGES:]
-    _CHAT_HISTORY[chat_id] = (time.time(), trimmed)
+    _CHAT_HISTORY_MEM[chat_id] = (time.time(), current[-_MAX_HISTORY_MESSAGES:])
 
 
 def clear_chat_history(chat_id: int) -> None:
-    """Очищает историю диалога для указанного chat_id."""
-    _CHAT_HISTORY.pop(chat_id, None)
+    """Очищает активную историю диалога."""
+    _CHAT_HISTORY_MEM.pop(chat_id, None)
+    if DB_READY:
+        try:
+            db.clear_chat_messages(chat_id)
+        except Exception as e:
+            log(f"⚠️ Ошибка очистки истории в БД: {e}")
 
 
 def format_history_block(chat_id: int) -> str:
@@ -264,7 +303,7 @@ def format_history_block(chat_id: int) -> str:
         role_label = "Пользователь" if item["role"] == "user" else "Ассистент"
         lines.append(f"{role_label}: {item['text']}")
     return (
-        "[Контекст недавнего диалога, актуально в течение 2 часов]\n"
+        "[Контекст недавнего диалога]\n"
         + "\n".join(lines)
         + "\n\n"
     )
@@ -687,9 +726,9 @@ def _register_cron_job(job_id: str, chat_id: int, topic: str, time_hm: str):
 
 
 def restore_daily_digests():
-    """Восстанавливает сохранённые ежедневные рассылки при старте бота."""
+    """Восстанавливает сохранённые ежедневные рассылки из PostgreSQL (или диска) при старте."""
     with _DIGESTS_LOCK:
-        saved = _load_digests_from_disk()
+        saved = db.load_all_digests() if DB_READY else _load_digests_from_disk()
         _DAILY_DIGESTS.clear()
         restored = 0
         for job_id, item in saved.items():
@@ -708,7 +747,8 @@ def restore_daily_digests():
                 restored += 1
             except Exception as e:
                 log(f"⚠️ Пропущена некорректная рассылка {job_id}: {e}")
-        _save_digests_to_disk(_DAILY_DIGESTS)
+        if not DB_READY:
+            _save_digests_to_disk(_DAILY_DIGESTS)
         if restored:
             log(f"🔁 Восстановлено ежедневных рассылок: {restored}")
 
@@ -755,7 +795,10 @@ def manage_daily_digest(
             except Exception:
                 pass
             removed_info = _DAILY_DIGESTS.pop(clean_id)
-            _save_digests_to_disk(_DAILY_DIGESTS)
+            if DB_READY:
+                db.delete_digest(clean_id)
+            else:
+                _save_digests_to_disk(_DAILY_DIGESTS)
             return (
                 f"Удалена ежедневная рассылка в {removed_info['time_hm']}"
                 f" по теме «{removed_info['topic']}»."
@@ -782,7 +825,10 @@ def manage_daily_digest(
                 "topic": clean_topic,
                 "time_hm": clean_time,
             }
-            _save_digests_to_disk(_DAILY_DIGESTS)
+            if DB_READY:
+                db.upsert_digest(job_id, target_chat_id, clean_topic, clean_time)
+            else:
+                _save_digests_to_disk(_DAILY_DIGESTS)
             log(
                 f"✅ Добавлена ежедневная рассылка {job_id} на {clean_time}:"
                 f" '{clean_topic}'"
@@ -795,6 +841,165 @@ def manage_daily_digest(
     return "Неизвестное действие. Используй 'add', 'list' или 'remove'."
 
 
+# === ИНСТРУМЕНТЫ ДОСЬЕ ПРОЕКТА КЕВИНА И АРХИВА ===
+
+def get_kevin_dossier(section: str = "summary") -> str:
+    """Читает досье проекта Кевина из базы данных.
+    section: 'summary' (кратко всё), 'character' (паспорт героя), 'rules' (выученные правила), 'episodes_overview' (список 14 серий).
+    """
+    log(f"📂 Вызов get_kevin_dossier(section='{section}')")
+    if not DB_READY:
+        return "База данных PostgreSQL не подключена."
+    dossier = db.load_dossier("kevin") or db.DEFAULT_KEVIN_DOSSIER
+    sec = (section or "summary").strip().lower()
+
+    if sec == "character":
+        return json.dumps(dossier.get("character", {}), ensure_ascii=False, indent=2)
+    if sec == "rules":
+        rules = dossier.get("learned_rules", [])
+        return "Накопленные правила проекта Кевина:\n" + "\n".join(
+            f"{idx}. {r}" for idx, r in enumerate(rules, 1)
+        )
+    if sec == "episodes_overview":
+        eps = dossier.get("episodes", {})
+        lines = []
+        for i in range(1, 15):
+            ep = eps.get(str(i), {})
+            lines.append(
+                f"Серия {i}: {ep.get('title', '')} | статус: {ep.get('status', 'planned')} | {ep.get('synopsis', '')[:120]}"
+            )
+        return "\n".join(lines)
+
+    # summary
+    char = dossier.get("character", {})
+    rules = dossier.get("learned_rules", [])
+    eps = dossier.get("episodes", {})
+    ep_lines = [
+        f"- Серия {i} ({eps.get(str(i), {}).get('status', 'planned')}): {eps.get(str(i), {}).get('title', f'Серия {i}')}"
+        for i in range(1, 15)
+    ]
+    return (
+        f"ПАСПОРТ ПЕРСОНАЖА:\n{json.dumps(char, ensure_ascii=False, indent=2)}\n\n"
+        f"НАКОПЛЕННЫЕ ПРАВИЛА ({len(rules)}):\n"
+        + "\n".join(f"- {r}" for r in rules)
+        + "\n\nСТАТУС 14 СЕРИЙ:\n"
+        + "\n".join(ep_lines)
+    )
+
+
+def update_kevin_character(field: str, value: str) -> str:
+    """Обновляет поле в паспорте Кевина в базе данных.
+    field: например 'face_and_hair', 'physique', 'style', 'consistency_tokens', 'speech_style', 'boundaries' или любое новое поле.
+    """
+    log(f"✏️ Вызов update_kevin_character(field='{field}', value='{value[:80]}...')")
+    if not DB_READY:
+        return "База данных PostgreSQL не подключена."
+    dossier = db.load_dossier("kevin") or json.loads(json.dumps(db.DEFAULT_KEVIN_DOSSIER))
+    char = dossier.setdefault("character", {})
+    app_sec = char.setdefault("appearance", {})
+    pers_sec = char.setdefault("personality", {})
+
+    clean_field = (field or "").strip()
+    if clean_field in pers_sec:
+        pers_sec[clean_field] = value.strip()
+    else:
+        app_sec[clean_field] = value.strip()
+
+    db.save_dossier(dossier, "kevin")
+    return f"Паспорт Кевина обновлён: поле «{clean_field}» сохранено в базе."
+
+
+def get_episode_details(episode_number: int) -> str:
+    """Возвращает подробную карточку конкретной серии проекта Кевина (от 1 до 14)."""
+    log(f"🎬 Вызов get_episode_details(episode_number={episode_number})")
+    if not DB_READY:
+        return "База данных PostgreSQL не подключена."
+    ep_num = int(episode_number)
+    if ep_num < 1 or ep_num > 14:
+        return "Номер серии должен быть от 1 до 14."
+    dossier = db.load_dossier("kevin") or db.DEFAULT_KEVIN_DOSSIER
+    ep = dossier.get("episodes", {}).get(str(ep_num), {})
+    return json.dumps(ep, ensure_ascii=False, indent=2)
+
+
+def update_episode(
+    episode_number: int,
+    title: str = "",
+    status: str = "",
+    synopsis: str = "",
+    location_and_outfit: str = "",
+    visual_prompt: str = "",
+    notes: str = "",
+) -> str:
+    """Обновляет данные конкретной серии (1..14) проекта Кевина в базе данных."""
+    log(f"🎬 Вызов update_episode(episode_number={episode_number}, status='{status}')")
+    if not DB_READY:
+        return "База данных PostgreSQL не подключена."
+    ep_num = int(episode_number)
+    if ep_num < 1 or ep_num > 14:
+        return "Номер серии должен быть от 1 до 14."
+
+    dossier = db.load_dossier("kevin") or json.loads(json.dumps(db.DEFAULT_KEVIN_DOSSIER))
+    episodes = dossier.setdefault("episodes", {})
+    ep = episodes.setdefault(str(ep_num), {"number": ep_num})
+
+    if title.strip():
+        ep["title"] = title.strip()
+    if status.strip():
+        ep["status"] = status.strip()
+    if synopsis.strip():
+        ep["synopsis"] = synopsis.strip()
+    if location_and_outfit.strip():
+        ep["location_and_outfit"] = location_and_outfit.strip()
+    if visual_prompt.strip():
+        prompts = ep.setdefault("visual_prompts", [])
+        if visual_prompt.strip() not in prompts:
+            prompts.append(visual_prompt.strip())
+    if notes.strip():
+        ep["notes"] = notes.strip()
+
+    db.save_dossier(dossier, "kevin")
+    return f"Серия №{ep_num} успешно обновлена и сохранена в базе данных."
+
+
+def add_learned_rule(rule_text: str) -> str:
+    """Добавляет новое постоянное правило или удачную находку в базу знаний проекта Кевина."""
+    clean_rule = " ".join((rule_text or "").split()).strip()
+    log(f"🧠 Вызов add_learned_rule(rule='{clean_rule}')")
+    if not DB_READY:
+        return "База данных PostgreSQL не подключена."
+    if not clean_rule:
+        return "Текст правила пуст."
+
+    dossier = db.load_dossier("kevin") or json.loads(json.dumps(db.DEFAULT_KEVIN_DOSSIER))
+    rules = dossier.setdefault("learned_rules", [])
+    if clean_rule not in rules:
+        rules.append(clean_rule)
+        db.save_dossier(dossier, "kevin")
+        return f"Правило сохранено в долговременную память проекта: «{clean_rule}»."
+    return "Такое правило уже записано в базе проекта."
+
+
+def search_past_discussions(keyword: str) -> str:
+    """Ищет упоминания по ключевому слову во всём архиве переписки в PostgreSQL."""
+    clean_kw = " ".join((keyword or "").split()).strip()
+    log(f"🗂️ Вызов search_past_discussions(keyword='{clean_kw}')")
+    if not DB_READY:
+        return "Архив переписки в PostgreSQL не подключён."
+    target_chat_id = USER_ID if USER_ID != 0 else 0
+    if not target_chat_id or not clean_kw:
+        return "Не задан USER_ID или пустой запрос."
+
+    matches = db.search_chat_messages(target_chat_id, clean_kw, limit=8)
+    if not matches:
+        return f"В архиве переписки не найдено упоминаний «{clean_kw}»."
+    lines = [
+        f"[{m['date']}] {m['role']}: {m['content'][:450]}"
+        for m in matches
+    ]
+    return "Найденные фрагменты из архива переписки:\n" + "\n\n".join(lines)
+
+
 def ask_gemini(
     prompt_text: str,
     retries: int = 2,
@@ -805,7 +1010,7 @@ def ask_gemini(
     audio_mime: str = "audio/ogg",
     history_prefix: str = "",
 ) -> str:
-    """Запрос к Gemini (текст, фото и/или голос) с инструментами web_search, read_url, schedule_reminder и manage_daily_digest."""
+    """Запрос к Gemini (текст, фото и/или голос) с инструментами поиска, расписания и досье Кевина."""
     now_str = datetime.now(tz).strftime("%Y-%m-%d %H:%M (%A)")
     enriched_prompt = (
         f"[Текущее локальное время ({TZ_NAME}): {now_str}]\n\n"
@@ -830,7 +1035,7 @@ def ask_gemini(
 
     tool_calls_count = 0
 
-    def guarded_web_search(query: str, deep: bool = False) -> str:
+    def _check_limit() -> str | None:
         nonlocal tool_calls_count
         tool_calls_count += 1
         if tool_calls_count > _MAX_TOOL_CALLS_PER_TURN:
@@ -838,24 +1043,19 @@ def ask_gemini(
                 "Достигнут лимит вызовов инструментов на один ответ. Сформируй"
                 " итоговый ответ на основе уже собранных данных."
             )
-        return web_search(query, deep=deep)
+        return None
+
+    def guarded_web_search(query: str, deep: bool = False) -> str:
+        err = _check_limit()
+        return err if err else web_search(query, deep=deep)
 
     def guarded_read_url(url: str) -> str:
-        nonlocal tool_calls_count
-        tool_calls_count += 1
-        if tool_calls_count > _MAX_TOOL_CALLS_PER_TURN:
-            return (
-                "Достигнут лимит вызовов инструментов на один ответ. Сформируй"
-                " итоговый ответ на основе уже прочитанных материалов."
-            )
-        return read_url(url)
+        err = _check_limit()
+        return err if err else read_url(url)
 
     def guarded_schedule_reminder(reminder_text: str, run_at_local: str) -> str:
-        nonlocal tool_calls_count
-        tool_calls_count += 1
-        if tool_calls_count > _MAX_TOOL_CALLS_PER_TURN:
-            return "Достигнут лимит вызовов инструментов на один ответ."
-        return schedule_reminder(reminder_text, run_at_local)
+        err = _check_limit()
+        return err if err else schedule_reminder(reminder_text, run_at_local)
 
     def guarded_manage_daily_digest(
         action: str,
@@ -863,16 +1063,61 @@ def ask_gemini(
         time_local: str = "",
         digest_id: str = "",
     ) -> str:
-        nonlocal tool_calls_count
-        tool_calls_count += 1
-        if tool_calls_count > _MAX_TOOL_CALLS_PER_TURN:
-            return "Достигнут лимит вызовов инструментов на один ответ."
-        return manage_daily_digest(
-            action=action,
-            topic=topic,
-            time_local=time_local,
-            digest_id=digest_id,
+        err = _check_limit()
+        return (
+            err
+            if err
+            else manage_daily_digest(
+                action=action,
+                topic=topic,
+                time_local=time_local,
+                digest_id=digest_id,
+            )
         )
+
+    def guarded_get_kevin_dossier(section: str = "summary") -> str:
+        err = _check_limit()
+        return err if err else get_kevin_dossier(section=section)
+
+    def guarded_update_kevin_character(field: str, value: str) -> str:
+        err = _check_limit()
+        return err if err else update_kevin_character(field=field, value=value)
+
+    def guarded_get_episode_details(episode_number: int) -> str:
+        err = _check_limit()
+        return err if err else get_episode_details(episode_number=episode_number)
+
+    def guarded_update_episode(
+        episode_number: int,
+        title: str = "",
+        status: str = "",
+        synopsis: str = "",
+        location_and_outfit: str = "",
+        visual_prompt: str = "",
+        notes: str = "",
+    ) -> str:
+        err = _check_limit()
+        return (
+            err
+            if err
+            else update_episode(
+                episode_number=episode_number,
+                title=title,
+                status=status,
+                synopsis=synopsis,
+                location_and_outfit=location_and_outfit,
+                visual_prompt=visual_prompt,
+                notes=notes,
+            )
+        )
+
+    def guarded_add_learned_rule(rule_text: str) -> str:
+        err = _check_limit()
+        return err if err else add_learned_rule(rule_text=rule_text)
+
+    def guarded_search_past_discussions(keyword: str) -> str:
+        err = _check_limit()
+        return err if err else search_past_discussions(keyword=keyword)
 
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
@@ -881,6 +1126,12 @@ def ask_gemini(
             guarded_read_url,
             guarded_schedule_reminder,
             guarded_manage_daily_digest,
+            guarded_get_kevin_dossier,
+            guarded_update_kevin_character,
+            guarded_get_episode_details,
+            guarded_update_episode,
+            guarded_add_learned_rule,
+            guarded_search_past_discussions,
         ],
     )
 
@@ -957,14 +1208,26 @@ def ask_gemini(
 def handle_start(message):
     if not check_message_dedup(message, "cmd_start") or not check_access(message):
         return
+    db_status = "подключена (Neon PostgreSQL)" if DB_READY else "локально в памяти"
     bot.reply_to(
         message,
-        "Бот запущен: умеет искать актуальную информацию, читать страницы для"
-        " ресерча и аналитики, проверять факты (включая YouTube-видео), разбирать"
-        " фото и голосовые сообщения, ставить напоминания и ежедневные сводки,"
-        " а также помнить контекст диалога в течение 2 часов.\n\nКоманда /new —"
-        " вызвать кнопку сброса контекста и начала нового диалога.",
+        f"Бот запущен (база данных: {db_status}).\n\n"
+        "• Поиск, фактчекинг (включая YouTube), разбор фото и голосовых\n"
+        "• Постоянные напоминания и ежедневные сводки\n"
+        "• Долговременная память по проекту «Кевин» (паспорт, 14 серий, правила)\n\n"
+        "Команды:\n"
+        "/kevin — сводка досье Кевина и прогресса 14 серий\n"
+        "/new — очистить историю диалога",
     )
+
+
+@bot.message_handler(commands=["kevin"])
+def handle_kevin_status(message):
+    if not check_message_dedup(message, "cmd_kevin") or not check_access(message):
+        return
+    summary = get_kevin_dossier("summary")
+    for chunk in split_text(f"📂 Досье проекта «Кевин»:\n\n{summary}"):
+        bot.send_message(message.chat.id, chunk)
 
 
 @bot.message_handler(commands=["new"])
@@ -973,8 +1236,8 @@ def handle_new_chat(message):
         return
     bot.reply_to(
         message,
-        "Нажми кнопку ниже, чтобы очистить контекст текущего диалога (2 ч)"
-        " и начать с чистого листа.",
+        "Нажми кнопку ниже, чтобы очистить историю текущего диалога"
+        " и начать с чистого листа (досье Кевина в базе при этом сохраняется).",
         reply_markup=build_new_chat_keyboard(),
     )
 
@@ -995,14 +1258,14 @@ def handle_new_chat_callback(call):
         bot.edit_message_text(
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
-            text="🔄 Новый диалог начат — прошлый контекст очищен.",
+            text="🔄 Новый диалог начат — история чата очищена.",
             reply_markup=None,
         )
     except Exception as e:
         log(f"⚠️ Не удалось обновить сообщение после сброса диалога: {e}")
         bot.send_message(
             call.message.chat.id,
-            "🔄 Новый диалог начат — прошлый контекст очищен.",
+            "🔄 Новый диалог начат — история чата очищена.",
         )
 
 
@@ -1142,9 +1405,9 @@ def handle_voice(message):
                 "Слушаю и проверяю сказанное...",
             )
             prompt = (
-                "Послушай голосовое сообщение. Если в нём есть вопрос, задача или"
-                " просьба поставить напоминание или регулярную рассылку — выполни"
-                " её и ответь по делу. Если нужно, кратко зафиксируй суть сказанного."
+                "Послушай голосовое сообщение. Если в нём есть вопрос, задача,"
+                " обновление по проекту Кевина или просьба поставить напоминание"
+                " или регулярную рассылку — выполни её и ответь по делу."
             )
             history_prefix = format_history_block(message.chat.id)
             reply_text = ask_gemini(
@@ -1257,7 +1520,6 @@ def run_flask():
 
 
 def run_polling():
-    # Небольшая задержка при старте снижает вероятность 409 при rolling-деплое
     time.sleep(2)
     log("🔄 Сбрасываем вебхуки и запускаем пуллинг...")
     try:
